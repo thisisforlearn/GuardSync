@@ -1,0 +1,37 @@
+# Rust
+target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Android
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p12
+local.properties
+.gradle/
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Secrets / keys / credentials (NEVER commit)
+*.env
+.env
+secrets/
+*.pem
+*.key
+*.sec
+guardsync-signing*
+keystore.properties
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
+
+# Browser images scratch
+Brower-images/raw/
