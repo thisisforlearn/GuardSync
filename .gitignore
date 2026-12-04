@@ -16,6 +16,9 @@ captures/
 .externalNativeBuild/
 .cxx/
 
+# toolchain scratch
+.tools/
+
 # Secrets / keys / credentials (NEVER commit)
 *.env
 .env
