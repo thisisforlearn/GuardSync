@@ -86,5 +86,4 @@ signed release APK; Rust core and desktop CLI pass with clippy `-D warnings` and
   upstream APIs (documented in code).
 - Passphrase strength is the user's responsibility (length policy only; PBKDF2 cannot fix a weak
   passphrase).
-- One unexplained one-off failure of the `beginConsume` concurrency test was observed and did not
-  reproduce in 5 subsequent runs; it is recorded rather than claimed fixed.
+- One one-off failure of the `beginConsume` concurrency test was observed twice in full-suite runs. The exact root cause was not proven, but `beginConsume` now verifies post-rename ownership (the source must be gone and the processing file present, otherwise the caller loses the race), and three consecutive full-suite runs passed afterwards. Recorded honestly rather than declared root-caused.
