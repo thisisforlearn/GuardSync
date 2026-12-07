@@ -1,16 +1,17 @@
 //! High-entropy key generation.
 //!
-//! 128-character secrets drawn from a **ChaCha20-based OS CSPRNG** with
-//! **rejection sampling to eliminate modulo bias**, exactly as requested.
-//! Keys are generated at pairing time (QR scan) on-device; nothing is sent in clear.
+//! 128-character secrets drawn **directly from the OS CSPRNG** (`getrandom`) with
+//! **rejection sampling to eliminate modulo bias**. No seeded PRNG state is kept in
+//! memory: each output byte comes from the operating system and the scratch buffer is
+//! zeroized after use. Keys are generated at pairing time (QR scan) on-device; nothing is
+//! sent in clear.
 //!
-//! Entropy honesty: output space is `64^128 = 2^768`, but the ChaCha20 PRG is seeded with a
-//! 32-byte (256-bit) key from the OS CSPRNG, so **min-entropy <= 256 bits, not 768**. We report
-//! 256 for security; `OUTPUT_BITS`=768 is output length only. (768 still vastly exceeds 128.)
+//! Entropy honesty: output space is `64^128 = 2^768`, but the underlying OS CSPRNG is
+//! seeded with at most 256 bits of entropy, so **min-entropy <= 256 bits, not 768**. We
+//! report 256 for security; `OUTPUT_BITS`=768 is output length only. (768 still vastly
+//! exceeds 128.)
 
-use rand::{RngCore, SeedableRng};
-use rand_chacha::ChaCha20Rng;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::Result;
 
@@ -22,32 +23,33 @@ pub const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrst
 
 /// Output length in bits (128 * 6). NOT entropy. See module docs.
 pub const OUTPUT_BITS: u32 = 768;
-/// Conservative security bits: 32-byte ChaCha20 seed from OS CSPRNG => <= 256.
+/// Conservative security bits: OS CSPRNG entropy behind the 128 chars => <= 256.
 pub const SECURITY_BITS: u32 = 256;
 /// Kept for compatibility; equals `SECURITY_BITS` (honest).
 pub const SECRET_ENTROPY_BITS: u32 = SECURITY_BITS;
 
 /// Generate a **128-character** secret.
 ///
-/// - OS CSPRNG `getrandom` -> 32-byte seed -> **ChaCha20** CSPRNG (`from_seed`). No panic on
-///   OS-RNG failure: returns `Err(Error::Rng)`. (`from_entropy` panics; we don't use it.)
+/// - Bytes come directly from the OS CSPRNG (`getrandom`); no seeded PRNG state is
+///   retained. No panic on OS-RNG failure: returns `Err(Error::Rng)`.
 /// - **Rejection sampling**: discard bytes `>= limit` where `limit = 256 - (256 % n)`.
 /// - `n = 64` (power of two) so `limit == 256`, rejection applied anyway. `n=64 <= 256` safe.
+/// - The scratch buffer and the byte buffer on error are zeroized.
+///
+/// **Caller obligation:** the returned `String` is a plain container for a secret (kept for
+/// API compatibility). Wrap it in [`Zeroizing`] or zeroize it when done;
+/// [`generate_secret_zeroizing`] does that for you.
 pub fn generate_secret() -> Result<String> {
-    let mut seed = [0u8; 32];
-    getrandom::getrandom(&mut seed).map_err(|_| crate::error::Error::Rng)?;
-    let mut rng = ChaCha20Rng::from_seed(seed);
-    seed.zeroize();
-
     let n = ALPHABET.len(); // 64
     debug_assert!((1..=256).contains(&n));
     let limit = 256usize - (256usize % n); // 256 for n=64; limit%n==0 => no bias
 
-    let mut out = Vec::with_capacity(SECRET_LEN);
-    let mut chunk = [0u8; 64];
+    // Both buffers are zeroized on every exit path (including OS-RNG errors).
+    let mut out = Zeroizing::new(Vec::with_capacity(SECRET_LEN));
+    let mut chunk = Zeroizing::new([0u8; 64]);
 
     while out.len() < SECRET_LEN {
-        rng.fill_bytes(&mut chunk);
+        getrandom::getrandom(chunk.as_mut()).map_err(|_| crate::error::Error::Rng)?;
         for &b in chunk.iter() {
             let v = b as usize;
             if v < limit {
@@ -60,9 +62,19 @@ pub fn generate_secret() -> Result<String> {
         }
     }
 
-    chunk.zeroize();
-    let s = String::from_utf8(out).map_err(|_| crate::error::Error::Malformed)?;
-    Ok(s)
+    match String::from_utf8(std::mem::take(&mut *out)) {
+        Ok(secret) => Ok(secret),
+        Err(e) => {
+            let mut bytes = e.into_bytes();
+            bytes.zeroize();
+            Err(crate::error::Error::Malformed)
+        }
+    }
+}
+
+/// Like [`generate_secret`] but returns a self-zeroizing container.
+pub fn generate_secret_zeroizing() -> Result<Zeroizing<String>> {
+    Ok(Zeroizing::new(generate_secret()?))
 }
 
 /// Conservative security bits (honest): 256. (Not output length 768.)

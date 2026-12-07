@@ -22,12 +22,27 @@ captures/
 # Secrets / keys / credentials (NEVER commit)
 *.env
 .env
+.env.*
 secrets/
 *.pem
 *.key
 *.sec
+*.p8
+*.bks
+*.jceks
+*.asc
+*.gpg
 guardsync-signing*
 keystore.properties
+
+# scratch / local artifacts
+.tmp/
+.kotlin/
+*.hprof
+dist/
+
+# vendored upstream fork (never committed from here; see docs/ANDROID_FORK.md)
+fork/
 
 # OS / editor
 .DS_Store
@@ -38,3 +53,7 @@ Thumbs.db
 
 # Browser images scratch
 Brower-images/raw/
+
+# signing / IDE
+*.idsig
+*.iml

@@ -1,3 +1,21 @@
 # guardsync-desktop
 
-Windows-first desktop receiver. Shares `guardsync` core. Receives using the **same user-set password**; OS keyring/DPAPI; own AES-256 + signed pairing; nothing secret to community servers; layered fallbacks; progress bar; GPLv3. **Not built here.**
+Windows-first desktop CLI. Shares the `guardsync` Rust core.
+
+- **Crypto:** AES-256-GCM-SIV, Argon2id (explicit `scrypt` alternative), HKDF-SHA-512, Ed25519
+  signed pairing, replay cache, rotation, revocation.
+- **Storage:** the pairing secret is kept in a password-sealed `GSK1` file written with 0600
+  permissions via atomic replace - **no OS keyring / DPAPI dependency**. The password comes from a
+  file, stdin, `GUARDSYNC_PASSWORD`, or a no-echo terminal prompt - never argv.
+- **Commands:** `keygen`, `pair`, `verify`, `send`, `receive`, `safety`, `status`, `identity`,
+  `receive-pairing` (see `--help`).
+- **Behaviour:** nothing secret is sent to community servers; sealed envelopes only; terminal output
+  is escaped by default (`--raw` for message bytes); no secret is printed or logged.
+
+```sh
+cargo test --manifest-path guardsync-desktop/Cargo.toml
+cargo run  --manifest-path guardsync-desktop/Cargo.toml -- --help
+```
+
+**Status:** builds and passes 91 tests on Windows; clippy/fmt clean. The Android app is a separate
+deliverable. GPL-3.0-only.

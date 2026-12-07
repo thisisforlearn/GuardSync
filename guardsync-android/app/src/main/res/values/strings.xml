@@ -1,4 +1,148 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">GuardSync</string>
+
+    <!-- Screen chrome -->
+    <string name="screen_title">GuardSync pairing</string>
+    <string name="screen_subtitle">Offline QR pairing and a local pairing-secret vault. Secrets stay on this device.</string>
+
+    <!-- Status -->
+    <string name="status_title">Status</string>
+    <string name="status_hardware_label">Wrapping key</string>
+    <string name="status_hardware_unavailable">Unavailable (no wrapping key yet)</string>
+    <string name="status_hardware_software">Software-backed</string>
+    <string name="status_hardware_tee">Hardware-backed (TEE)</string>
+    <string name="status_hardware_strongbox">Hardware-backed (StrongBox)</string>
+    <string name="status_hardware_unknown">Unknown</string>
+    <string name="status_secret_label">Pairing secret</string>
+    <string name="status_secret_present">Stored</string>
+    <string name="status_secret_absent">Not stored</string>
+    <string name="status_secret_unknown">Unknown</string>
+    <string name="status_version_label">App version</string>
+    <string name="status_version_value">%1$s (%2$d)</string>
+    <string name="status_version_unknown">Unknown</string>
+
+    <!-- Pairing QR -->
+    <string name="pairing_title">Pairing QR</string>
+    <string name="pairing_explainer">The QR carries your device name, a stable device id and two random 32-byte public identifiers, sealed with AES-256-GCM under a passphrase you type. The passphrase is never inside the QR and never stored.</string>
+    <string name="pairing_key_present">Pairing key: in memory</string>
+    <string name="pairing_key_absent">Pairing key: none</string>
+    <string name="pairing_hint">Enter a passphrase, then show or scan a pairing QR. Use the same passphrase on both devices.</string>
+    <string name="pairing_show">Show pairing QR</string>
+    <string name="pairing_scan">Scan pairing QR</string>
+    <string name="pairing_stop_scan">Stop scanning</string>
+    <string name="pairing_done">Done</string>
+    <string name="pairing_copy_qr_text">Copy QR text</string>
+    <string name="pairing_qr_copied">QR text copied.</string>
+    <string name="pairing_qr_content_description">Pairing QR code</string>
+    <string name="pairing_safety_label">Peer fingerprint (local hint; not a verified match)</string>
+    <string name="pairing_qr_text_label">QR text</string>
+    <string name="pairing_generating">Building the pairing QR…</string>
+    <string name="pairing_ready">Pairing QR ready.</string>
+    <string name="pairing_generate_failed">Could not build the pairing QR: %1$s</string>
+    <string name="pairing_key_wiped">Pairing key wiped.</string>
+    <string name="pairing_scanning">Scanning… hold the other device QR in front of the camera.</string>
+    <string name="pairing_scan_stopped">Scanning stopped.</string>
+    <string name="pairing_scan_requires_key">Create the pairing QR first: the AES key exists only in memory and both devices must hold the same key.</string>
+    <string name="pairing_scan_requesting_permission">Requesting camera permission…</string>
+    <string name="pairing_scan_permission_denied">Camera permission denied, so scanning is unavailable. You can grant it in app settings.</string>
+    <string name="pairing_scan_no_camera">No camera is available on this device.</string>
+    <string name="pairing_scan_opening">Opening the scanned payload…</string>
+    <string name="pairing_scan_opened">Pairing payload opened. The peer fingerprint below is a local hint only: a one-way QR cannot detect a man-in-the-middle. Confirming acknowledges this session.</string>
+    <string name="pairing_scan_error">Camera error: %1$s</string>
+    <string name="pairing_scan_open_failed">Could not open the scanned payload: %1$s</string>
+    <string name="pairing_scan_peer_value">Peer: %1$s\nDevice id: %2$s\nPeer fingerprint (a hint, not a verified match):\n%3$s</string>
+    <string name="pairing_confirm_title">Confirm pairing</string>
+    <string name="pairing_confirm_message">Device: %1$s\nDevice id: %2$s\n\nPeer fingerprint:\n%3$s\n\nThis fingerprint combines the scanned identity with this device\'s identity. A one-way QR cannot detect a man-in-the-middle without a response step, so it is a hint, not a verified match.</string>
+    <string name="pairing_confirm_accept">Confirm</string>
+    <string name="pairing_confirm_cancel">Cancel</string>
+    <string name="pairing_confirmed">Confirmed with %1$s for this session. Nothing is persisted.</string>
+    <string name="pairing_rejected">Pairing not confirmed.</string>
+    <string name="pairing_open_settings">Open app settings</string>
+    <string name="device_name_fallback">Android device</string>
+
+    <!-- Vault -->
+    <string name="vault_title">Pairing secret</string>
+    <string name="vault_explainer">A 128-character secret generated from SecureRandom is wrapped by the Android Keystore and stored as ciphertext. Only its SHA-512 fingerprint is ever shown.</string>
+    <string name="vault_status_loading">Checking…</string>
+    <string name="vault_status_unavailable">Unavailable</string>
+    <string name="vault_status_present">Stored under the pairing_secret name.</string>
+    <string name="vault_status_absent">No pairing secret stored.</string>
+    <string name="vault_status_unreadable">Stored under the pairing_secret name (fingerprint unavailable).</string>
+    <string name="vault_unreadable">The stored secret could not be unwrapped. You can delete it and create a new one.</string>
+    <string name="vault_fingerprint_label">SHA-512 fingerprint</string>
+    <string name="vault_create">Create pairing secret</string>
+    <string name="vault_delete">Delete pairing secret</string>
+    <string name="vault_retry">Retry</string>
+    <string name="vault_created">Pairing secret created and stored.</string>
+    <string name="vault_deleted">Pairing secret deleted.</string>
+    <string name="vault_delete_confirm_title">Delete pairing secret?</string>
+    <string name="vault_delete_confirm_message">The stored ciphertext will be removed. This cannot be undone.</string>
+    <string name="vault_error">Vault error: %1$s</string>
+
+    <!-- About & licenses -->
+    <string name="about_open">About &amp; licenses</string>
+    <string name="about_title">About GuardSync</string>
+    <string name="about_version_loading">Version …</string>
+    <string name="about_version_value">Version %1$s (%2$d)</string>
+    <string name="about_author_label">Author</string>
+    <string name="about_author_value">Vaibhav</string>
+    <string name="about_links_title">Profiles</string>
+    <string name="about_link_github" translatable="false">GitHub: https://github.com/thisisforlearn</string>
+    <string name="about_link_gitlab" translatable="false">GitLab: https://gitlab.com/neko-meow</string>
+    <string name="about_link_huggingface" translatable="false">Hugging Face: https://huggingface.co/neko-i-am-a-cat</string>
+    <string name="about_links_hint">The profile links are selectable text; long-press to copy one.</string>
+    <string name="about_licenses_title">Licenses</string>
+    <string name="about_licenses_explainer">GuardSync code is licensed under GPL-3.0-only. ZXing core is licensed under Apache-2.0. The full license texts ship inside the app.</string>
+    <string name="about_license_guardsync">GuardSync: GNU GPL v3.0</string>
+    <string name="about_license_zxing">ZXing core: Apache License 2.0</string>
+    <string name="about_license_loading">Loading license text…</string>
+    <string name="about_license_unavailable">The license text could not be read from the app assets.</string>
+    <string name="about_copyright">Copyright © 2026 Vaibhav. GuardSync is free software distributed under GPL-3.0-only, without warranty.</string>
+    <string name="about_close">Close</string>
+
+    <!-- Generic -->
+    <string name="dialog_cancel">Cancel</string>
+    <string name="footer_note">Honest scope: the 32-byte values in the QR are random public identifiers, not signed keys. Pairing keys are memory-only; the local pairing secret is stored only as Keystore-wrapped ciphertext.</string>
+
+    <!-- Pairing UI messages (appended; existing entries above are untouched) -->
+    <string name="pairing_qr_copied_sensitive">QR text copied. The sealed QR payload (not the passphrase or key) is on the clipboard, marked sensitive. Tap Done to clear it.</string>
+    <string name="pairing_scan_permission_cancelled">Camera permission request cancelled. Scanning stays unavailable until permission is granted.</string>
+    <string name="pairing_scan_permission_granted">Camera permission granted. Tap Scan pairing QR to scan.</string>
+    <string name="pairing_value_unprintable">(unprintable)</string>
+    <string name="vault_delete_confirm_message_exact">This permanently deletes the stored pairing_secret ciphertext. If it is the last stored secret, the Android Keystore wrapping key is deleted as well, and anything wrapped by that key becomes unrecoverable.</string>
+    <string name="vault_delete_failed">The stored pairing secret could not be deleted.</string>
+    <string name="vault_deleted_key_deleted">Pairing secret deleted. No wrapping key remains because no stored secrets remain.</string>
+    <string name="vault_deleted_key_failed">Pairing secret deleted, but the wrapping key could not be deleted: %1$s</string>
+
+    <!-- QR scanner error details (shown through pairing_scan_error) -->
+    <string name="qr_error_invalid_size">invalid analysis size</string>
+    <string name="qr_error_camera_access">camera access denied</string>
+    <string name="qr_error_camera_permission">camera permission not granted</string>
+    <string name="qr_error_camera_start">camera start failed</string>
+    <string name="qr_error_camera">camera error %1$d</string>
+    <string name="qr_error_capture">capture request failed</string>
+    <string name="qr_error_configure">session configure failed</string>
+    <string name="qr_error_session">session creation failed</string>
+    <string name="qr_error_camera_unavailable">camera unavailable</string>
+    <string name="qr_error_unexpected">unexpected camera error</string>
+
+    <!-- Passphrase pairing, preview and round-4 messages -->
+    <string name="pairing_passphrase_label">Pairing passphrase</string>
+    <string name="pairing_passphrase_hint">At least %1$d characters; same on both devices</string>
+    <string name="pairing_passphrase_explainer">The passphrase (at least %1$d characters) seals the QR you show and opens the QR you scan. Type the same passphrase on both devices; it is never stored and is cleared when this screen is closed.</string>
+    <string name="pairing_passphrase_required">Enter a pairing passphrase first.</string>
+    <string name="pairing_passphrase_too_short">The passphrase must be at least %1$d characters.</string>
+    <string name="pairing_passphrase_lost">The passphrase was cleared when the screen was recreated. Enter it again and tap Scan.</string>
+    <string name="pairing_preview_content_description">Camera preview</string>
+    <string name="pairing_session_cleared">Session cleared.</string>
+    <string name="vault_delete_nothing">Nothing was stored under pairing_secret.</string>
+    <string name="vault_delete_key">Delete wrapping key</string>
+    <string name="vault_delete_key_confirm_title">Delete wrapping key?</string>
+    <string name="vault_delete_key_confirm_message">No pairing secret is stored. Deleting the Android Keystore wrapping key makes anything it wrapped unrecoverable. This cannot be undone.</string>
+    <string name="vault_key_deleted">Wrapping key deleted.</string>
+    <string name="vault_key_delete_blocked">The wrapping key was not deleted because stored secrets remain.</string>
+    <string name="pairing_scan_clock_skew">The QR appears to be from the future: this device\'s clock is probably behind. Sync the clock and try again.</string>
+    <string name="pairing_scan_too_old">The QR is older than 10 minutes, or this device\'s clock is ahead of the device that made it. Sync the clock and try again if the QR was just created.</string>
+    <string name="ui_unexpected_error">Something went wrong: %1$s</string>
 </resources>

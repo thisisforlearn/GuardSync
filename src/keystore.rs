@@ -1,7 +1,8 @@
 //! Locally-encrypted secret storage format.
 //!
-//! The secret is encrypted with **AES-256-GCM-SIV** under a key derived (Argon2id + scrypt
-//! fallback) from a user password + random salt. Nothing secret is written in clear.
+//! The secret is encrypted with **AES-256-GCM-SIV** under a key derived with **Argon2id**
+//! (the explicit `scrypt` alternative lives in `crypto`) from a user password + random salt.
+//! Nothing secret is written in clear.
 //! On Android the resulting blob is stored in app-private storage AND wrapped with an
 //! Android Keystore/hardware key by the platform layer; on desktop in the OS keyring.
 //! This module produces the portable encrypted blob; it never stores plaintext.
@@ -55,10 +56,15 @@ pub fn seal_secret(master_password: &[u8], name: &[u8], secret: &[u8]) -> Result
 
 /// Decrypt a blob produced by [`seal_secret`]. Returns `Zeroizing<Vec<u8>>`.
 pub fn open_secret(master_password: &[u8], name: &[u8], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    check_password(master_password)?;
     if master_password.len() > MAX_PASSWORD_LEN || name.len() > MAX_NAME_LEN {
         return Err(Error::Malformed);
     }
     if blob.len() < MIN_BLOB_LEN {
+        return Err(Error::Malformed);
+    }
+    // Hard upper bound before the KDF (an attacker-supplied blob could otherwise be huge).
+    if blob.len() > MIN_BLOB_LEN.saturating_add(MAX_SECRET_LEN) {
         return Err(Error::Malformed);
     }
     if &blob[..MAGIC_LEN] != MAGIC {
@@ -79,6 +85,7 @@ pub fn open_secret(master_password: &[u8], name: &[u8], blob: &[u8]) -> Result<Z
 }
 
 fn check_lengths(master_password: &[u8], name: &[u8], secret: &[u8]) -> Result<()> {
+    check_password(master_password)?;
     if master_password.len() > MAX_PASSWORD_LEN {
         return Err(Error::Malformed);
     }
@@ -88,7 +95,15 @@ fn check_lengths(master_password: &[u8], name: &[u8], secret: &[u8]) -> Result<(
     if secret.len() > MAX_SECRET_LEN {
         return Err(Error::Malformed);
     }
-    // NOTE: empty password allowed by construction; caller/UI must enforce policy.
+    Ok(())
+}
+
+/// An empty password is rejected here (not left to the caller): an empty password offers no
+/// protection and made `seal`/`open` trivially usable with no user input.
+fn check_password(master_password: &[u8]) -> Result<()> {
+    if master_password.is_empty() {
+        return Err(Error::InvalidInput);
+    }
     Ok(())
 }
 

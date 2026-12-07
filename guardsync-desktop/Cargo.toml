@@ -1,0 +1,50 @@
+[package]
+name = "guardsync-desktop"
+version = "0.1.0"
+edition = "2021"
+# Matches the shared `guardsync` core crate (edition 2024, MSRV 1.100).
+rust-version = "1.100"
+description = "Windows-first GuardSync desktop RECEIVER: local-first, AES-256 (AES-256-GCM-SIV), same user-set password both ends, signed pairing verified with open_pairing_verified, ReplayCache + RevocationSet, no secrets logged, no secrets to community servers, simple terminal progress bar."
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+# Path dependency on the shared `guardsync` core (read-only use; we never modify it).
+guardsync = { path = ".." }
+# Secret hygiene: zeroize passwords / keys on drop.
+zeroize = { version = "1", features = ["derive", "serde"] }
+# Revocation file (de)serialization. Non-secret data only.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Identity key (re)construction for local sealed storage of our own key.
+ed25519-dalek = "2"
+# No-echo terminal password prompt (Windows + Unix) without unsafe code.
+console = "0.16"
+
+# O_NOFOLLOW for symlink-safe file opens (Unix only; Windows uses handle attributes).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+# NOTE: no `panic = "abort"`; we keep unwinding so secrets' ZeroizeOnDrop still run on panic.
+
+# Argon2id is intentionally slow; optimize the crypto crates in dev/test builds so
+# `cargo test` stays practical without weakening KDF parameters (same as the core crate).
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.aes-gcm-siv]
+opt-level = 3
+
+[profile.dev.package.scrypt]
+opt-level = 3
+
+# Own workspace root: never touch the parent `GuardSync` workspace, its Cargo.lock, or shared files.
+[workspace]

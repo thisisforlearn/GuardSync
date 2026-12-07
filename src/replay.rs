@@ -1,6 +1,7 @@
 //! Replay protection.
 //!
-//! Tracks (sender, counter, id) and rejects replays/stale/duplicate messages.
+//! Tracks (sender, counter, id) and rejects replays, duplicates and stale/future timestamps
+//! (the latter as [`crate::error::Error::StaleTimestamp`], distinct from a replay).
 //! Bounded memory; rejects non-monotonic counters per sender; no integer overflow/panic.
 //! `counter == u64::MAX` is rejected (no valid next); first message accepts any counter incl. 0.
 
@@ -43,7 +44,48 @@ impl ReplayCache {
         self
     }
 
-    /// Check + record. Returns Err(Replay) on replay/stale/skewed.
+    /// Highest accepted counter for `sender`, if any (e.g. to persist a high-water mark).
+    pub fn highest_counter(&self, sender: &[u8; 32]) -> Option<u64> {
+        self.highest.get(sender).copied()
+    }
+
+    /// Restore a per-sender high-water mark from persisted state **without** accepting a
+    /// message. A later message must have a strictly greater counter. `highest == u64::MAX`
+    /// is rejected (reserved). Idempotent when the mark is already at/above `highest`.
+    ///
+    /// `now_unix` is accepted for API stability but is **not used**: a bare counter mark
+    /// carries no timestamp, so freshness/rollback cannot be checked here. Callers MUST
+    /// integrity-protect the persisted state they load (the desktop layer stores it next to
+    /// the local identity and authenticates courier replay state).
+    pub fn seed_high_water(
+        &mut self,
+        sender: &[u8; 32],
+        highest: u64,
+        _now_unix: i64,
+    ) -> crate::error::Result<()> {
+        if highest == u64::MAX {
+            return Err(crate::error::Error::Malformed);
+        }
+        match self.highest.get(sender) {
+            Some(&current) if current >= highest => Ok(()),
+            Some(&current) => {
+                debug_assert!(highest > current);
+                // Raising a mark is safe (rejects more); never lower it.
+                self.highest.insert(*sender, highest);
+                Ok(())
+            }
+            None => {
+                if self.highest.len() >= self.max_senders {
+                    return Err(crate::error::Error::Replay);
+                }
+                self.highest.insert(*sender, highest);
+                Ok(())
+            }
+        }
+    }
+
+    /// Check + record. Returns `Err(Replay)` for replays/duplicates/non-monotonic counters and
+    /// `Err(StaleTimestamp)` when the timestamp is outside the allowed skew window.
     ///
     /// `id` = unique message id; `sender` = sender key; `counter` = per-sender monotonic counter;
     /// `created_unix` = sender timestamp; `now_unix` = local time.
@@ -64,7 +106,8 @@ impl ReplayCache {
         let delta = (now_unix as i128) - (created_unix as i128);
         let skew = delta.unsigned_abs();
         if skew > self.max_skew_secs as u128 {
-            return Err(crate::error::Error::Replay);
+            // Distinct from a replay: the timestamp is stale/ahead, not a duplicate.
+            return Err(crate::error::Error::StaleTimestamp);
         }
 
         // duplicate (sender, id)
@@ -161,17 +204,40 @@ mod tests {
         let sender = id(1);
         assert!(matches!(
             c.check_and_record(&id(1), &sender, 1, 0, 10_000),
-            Err(Error::Replay)
+            Err(Error::StaleTimestamp)
         ));
         // extreme created must not panic nor bypass
         assert!(matches!(
             c.check_and_record(&id(2), &sender, 1, i64::MIN, 0),
-            Err(Error::Replay)
+            Err(Error::StaleTimestamp)
         ));
         assert!(matches!(
             c.check_and_record(&id(3), &sender, 1, i64::MAX, i64::MIN),
+            Err(Error::StaleTimestamp)
+        ));
+    }
+
+    #[test]
+    fn seed_high_water_rejects_lower_and_is_idempotent() {
+        let mut c = ReplayCache::new(100, 30);
+        let sender = id(1);
+        c.seed_high_water(&sender, 5, 0).unwrap();
+        c.seed_high_water(&sender, 5, 0).unwrap();
+        // a message at/below the seeded mark is a replay
+        assert!(matches!(
+            c.check_and_record(&id(2), &sender, 5, 0, 0),
             Err(Error::Replay)
         ));
+        // a higher mark is accepted; a lower one can never lower it
+        c.seed_high_water(&sender, 7, 0).unwrap();
+        assert_eq!(c.highest_counter(&sender), Some(7));
+        assert!(matches!(
+            c.check_and_record(&id(3), &sender, 6, 0, 0),
+            Err(Error::Replay)
+        ));
+        assert!(c.check_and_record(&id(4), &sender, 8, 0, 0).is_ok());
+        // u64::MAX is reserved
+        assert!(c.seed_high_water(&id(9), u64::MAX, 0).is_err());
     }
 
     #[test]

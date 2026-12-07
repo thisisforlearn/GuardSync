@@ -1,21 +1,38 @@
-# Android fork + APK (honest status)
+# Android: standalone app, fork notes and APK status
 
-Target: **fork `researchxxl/syncthing-android` (Syncthing-Fork, MPL-2.0, Java)** + add GuardSync `guardsync-android`.
+Project decision (interview): **standalone GuardSync app**, package `com.guardsync`, not a build of
+Syncthing-Fork. The app talks to a locally running Syncthing only through its loopback REST API
+(`SyncthingApi`) - no Syncthing-Fork source is copied or bundled.
 
-**Not built here.** No `java`/JDK, no Android SDK, no Android Studio installed copy on PATH/usual dirs, no `adb`, no Gradle found. (User said Android Studio was downloaded; not located.) **We will not silently install anything to C:/D: root.**
+## The `fork/` directory
 
-Unblock by EITHER:
-- provide Android Studio install path / SDK path; OR
-- grant permission to install JDK + Android SDK **inside `D:\passoerd-makes\GuardSync\.tools`** after testing fallbacks + valid reason; keep clean; nothing committed; `JAVA_HOME`/`ANDROID_HOME` set for build only.
+A local clone of `researchxxl/syncthing-android` (Syncthing-Fork, MPL-2.0, Java) may exist at
+`fork/syncthing-android` for reference. It is **git-ignored and never committed** from this project
+(a nested upstream clone is not a deliverable). If it is ever used, it must be pinned to a recorded
+commit and its MPL-2.0 files kept under MPL-2.0 - they cannot be relicensed as GPL.
 
-Build (once toolchain present):
+## Toolchain used
+
+- JDK: Android Studio's JBR (JDK 25) via `JAVA_HOME`
+- Android SDK: `ANDROID_HOME` (platform 35, build-tools 36.0.0, adb)
+- Gradle: the committed wrapper (`guardsync-android/gradlew`, 9.9.3, SHA-256 pinned)
+- AGP 9.0.0, compileSdk/targetSdk 35, minSdk 24
+
+## Build
 
 ```sh
-# clone fork as base, apply guardsync patches, add guardsync-android module
-./gradlew :guardsync-android:assembleRelease
+cd guardsync-android
+./gradlew assembleDebug
+./gradlew assembleRelease    # signed; keystore outside the repo, see keystore.properties
+./gradlew testDebugUnitTest lint
 ```
 
-- Android Keystore/hardware wrapping; app-private storage; no secrets in clear; no backup of secrets unless encrypted; QR scan; safety number; local-first.
-- Signing key read from `keystore.properties`/env; **never committed**; `.gitignore`.
-- `.gitignore` ignores `*.apk`, `*.jks`, `*.keystore`, `local.properties`, `*.env`.
-- No APK claimed until actually built + verified.
+Signing material is read from `guardsync-android/keystore.properties` (git-ignored). The build
+**fails closed** if it is missing and refuses a keystore inside the repository. `*.apk`, `*.jks`,
+`*.keystore`, `local.properties`, `keystore.properties` are never committed.
+
+## Status
+
+Built and unit-tested; signed release APK produced. **Not installed on a physical device** -
+camera, real Android Keystore/StrongBox and on-device behavior remain unverified. No APK is
+committed to git.

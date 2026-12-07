@@ -26,9 +26,21 @@ pub enum Error {
     /// Signature verification failed.
     #[error("signature verification failed")]
     BadSignature,
-    /// Replayed or stale message.
-    #[error("replayed or stale message")]
+    /// Replayed message (duplicate id, non-monotonic counter, or sender cap).
+    #[error("replayed message")]
     Replay,
+    /// Message timestamp is outside the allowed clock-skew window (not a replay).
+    #[error("message timestamp outside allowed clock skew")]
+    StaleTimestamp,
+    /// Message timestamp is too far in the future (beyond the bounded future skew).
+    #[error("message timestamp is not valid yet")]
+    NotYetValid,
+    /// Sender identity or device is revoked.
+    #[error("sender is revoked")]
+    Revoked,
+    /// Invalid input (for example an empty password). Carries no secret material.
+    #[error("invalid input")]
+    InvalidInput,
     /// Key rotation required (older than 6 months).
     #[error("key rotation required")]
     RotationRequired,

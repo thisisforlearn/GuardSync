@@ -21,17 +21,17 @@ Crypto / keygen / pairing / keystore / replay / transport. Real tests where feas
 ## Pairing
 - MITM; safety-number mismatch; replay sealed blob; wrong pairing secret; wrong pairing id; expired; version; both-ends; QR malformed; offline QR; concurrent pairing; duplicate; `SignedPairing` field swap.
 
-## Transport / reliability
-- LAN-only; WAN; IPv6; IPv4; NAT; relay down; discovery down; community down; self-hosted; manual; offline; captive portal; reconnect; backoff cap; safe resume; offline queue; duplicate suppression; integrity re-check; ordering; high-privacy drop community; ordering.
+## Transport / reliability (POLICY ONLY - src/transport.rs is a typed fallback list, no networking is implemented; the Syncthing courier is the only network transport and direct QUIC/TCP is NOT implemented)
+- fallback chain order; high-privacy drop community; backoff arithmetic; serde roundtrip. (LAN/WAN/IPv6/NAT/relay-down/discovery-down/captive-portal/safe-resume/offline-queue/duplicate-suppression are not implemented and not tested.)
 
 ## Syncthing interaction
 - device ID; API key local-only encrypted; never to community; untrusted-device beta honest; folder ID note; no reliance only on Syncthing.
 
-## Platform (when Android/desktop built; not yet verified)
+## Platform (Android app and desktop CLI built + unit-tested; on-device runtime still unverified)
 - Android Keystore locked; hardware; backup/restore; app kill; device lost; revocation; keystore unavailable fallback; locale; low-end; battery; permissions; notification; screen-off; doze.
 
 ## Fuzz / adversarial
 - fuzz sealed/blob/JSON; property roundtrips; attacker-subagent scenarios.
 
 ## Not covered (honest)
-- Android runtime, APK, Syncthing live sync, community server behavior in practice, hardware Keystore: require toolchain + device; not claimed.
+- Android runtime on a physical device, camera, hardware Keystore/StrongBox, Syncthing live sync, community server behavior in practice: require a device; not claimed.

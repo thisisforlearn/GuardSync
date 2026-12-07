@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- GuardSync launcher icon: a shield with a keyhole on the brand dark background. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Background -->
+    <path
+        android:fillColor="#0B1220"
+        android:pathData="M0,0h108v108h-108z" />
+
+    <!-- Shield body -->
+    <path
+        android:fillColor="#3DDC97"
+        android:pathData="M54,18 L84,28 L84,52 C84,70 71,84 54,90 C37,84 24,70 24,52 L24,28 Z" />
+
+    <!-- Inner shield -->
+    <path
+        android:fillColor="#0B1220"
+        android:pathData="M54,26 L76,33 L76,52 C76,65 67,76 54,81 C41,76 32,65 32,52 L32,33 Z" />
+
+    <!-- Keyhole -->
+    <path
+        android:fillColor="#3DDC97"
+        android:pathData="M54,43 m-7,0 a7,7 0 1,0 14,0 a7,7 0 1,0 -14,0" />
+    <path
+        android:fillColor="#3DDC97"
+        android:pathData="M50,52 h8 l-2,16 h-4 z" />
+</vector>

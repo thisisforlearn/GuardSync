@@ -69,7 +69,9 @@ pub fn backoff_ms(attempt: u32, base_ms: u64, cap_ms: u64) -> u64 {
 /// Reconnect policy.
 #[derive(Debug, Clone, Copy)]
 pub struct Reconnect {
-    /// Max attempts before giving up (u32::MAX = forever).
+    /// Max attempts before giving up. `u32::MAX` means effectively unlimited, but it is
+    /// still a finite bound: [`Reconnect::should_retry`] returns false once `attempt`
+    /// reaches `u32::MAX`.
     pub max_attempts: u32,
     /// Base backoff ms.
     pub base_ms: u64,

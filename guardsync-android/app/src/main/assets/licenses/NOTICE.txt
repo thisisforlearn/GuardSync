@@ -1,0 +1,42 @@
+GuardSync
+Copyright (C) 2026 Vaibhav
+
+GuardSync is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License, version 3 only
+(SPDX-License-Identifier: GPL-3.0-only). There is NO WARRANTY, to the extent
+permitted by law. See licenses/GPL-3.0.txt.
+
+Author: Vaibhav
+GitHub: https://github.com/thisisforlearn
+GitLab: https://gitlab.com/neko-meow
+Hugging Face: https://huggingface.co/neko-i-am-a-cat
+
+Bundled third-party components in this APK
+-----------------------------------------
+ZXing core 3.5.3 (com.google.zxing:core)
+  Copyright (C) ZXing authors - https://github.com/zxing/zxing
+  Licensed under the Apache License, Version 2.0.
+  See licenses/ZXing-Apache-2.0.txt.
+
+Kotlin standard library 2.2.10 (org.jetbrains.kotlin:kotlin-stdlib)
+  Copyright (C) JetBrains s.r.o. - https://kotlinlang.org
+  Licensed under the Apache License, Version 2.0.
+
+org.jetbrains:annotations 13.0
+  Copyright (C) JetBrains s.r.o.
+  Licensed under the Apache License, Version 2.0.
+
+The Apache License 2.0 text for the components above is bundled as
+licenses/ZXing-Apache-2.0.txt.
+
+License texts bundled with this APK
+----------------------------------
+licenses/GPL-3.0.txt          GNU General Public License v3.0 (GuardSync)
+licenses/ZXing-Apache-2.0.txt Apache License 2.0 (ZXing core, Kotlin stdlib, annotations)
+
+Origin note
+-----------
+GuardSync is an independent project inspired by Syncthing/Syncthing-Fork
+pairing workflows. No Syncthing-Fork (MPL-2.0) source is bundled in this
+APK. The Rust core and the desktop CLI are separate parts of the project.
+

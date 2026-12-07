@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust core + desktop (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test (core)
+        run: cargo test --locked
+      - name: Desktop CLI
+        run: |
+          cargo fmt --manifest-path guardsync-desktop/Cargo.toml -- --check
+          cargo clippy --locked --manifest-path guardsync-desktop/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path guardsync-desktop/Cargo.toml
+
+  rust-windows:
+    name: Desktop CLI (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test desktop on Windows
+        run: cargo test --locked --manifest-path guardsync-desktop/Cargo.toml
+
+  android:
+    name: Android app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;36.0.0 platform-tools'
+      - name: Lint + unit tests + debug APK
+        working-directory: guardsync-android
+        run: bash ./gradlew lint testDebugUnitTest assembleDebug --no-daemon --console=plain
+
+  android-release:
+    name: Android release (throwaway key)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;36.0.0 platform-tools'
+      - name: Generate throwaway signing key
+        working-directory: guardsync-android
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/ci.jks" -storetype PKCS12 \
+            -alias ci -keyalg RSA -keysize 2048 -validity 1000 \
+            -storepass ci-pass-123 -keypass ci-pass-123 -dname "CN=CI"
+          printf 'storeFile=%s\nstorePassword=ci-pass-123\nkeyAlias=ci\nkeyPassword=ci-pass-123\n' \
+            "$RUNNER_TEMP/ci.jks" > keystore.properties
+      - name: Assemble signed release + lint release
+        working-directory: guardsync-android
+        run: bash ./gradlew assembleRelease lintRelease --no-daemon --console=plain
+      - name: Verify signed APK and bundled notices
+        run: |
+          APK=guardsync-android/app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$APK"
+          unzip -l "$APK" | grep -q 'assets/licenses/GPL-3.0.txt'
+          unzip -l "$APK" | grep -q 'assets/licenses/NOTICE.txt'
+      - name: Signing must fail closed without material
+        working-directory: guardsync-android
+        run: |
+          rm -f keystore.properties
+          if bash ./gradlew assembleRelease --no-daemon --console=plain; then
+            echo "::error::assembleRelease unexpectedly succeeded without signing material"
+            exit 1
+          fi
+          echo "assembleRelease correctly refused to build unsigned"
