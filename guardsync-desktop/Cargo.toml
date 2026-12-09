@@ -20,6 +20,16 @@ serde_json = "1"
 ed25519-dalek = "2"
 # No-echo terminal password prompt (Windows + Unix) without unsafe code.
 console = "0.16"
+# Desktop GUI: pure-Rust immediate-mode GUI (no webview, no Node).
+# glow (OpenGL) renderer only: the default wgpu feature fails to compile here (ash/rustc crash).
+# clipboard+links are required for the paste-QR and hyperlink flows.
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard", "links"] }
+# QR code matrix generation (we render the matrix ourselves into an egui texture).
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+# Interoperable Android QR v2 payload: AES-256-GCM + PBKDF2-HMAC-SHA256 (RFC 8018).
+aes-gcm = "0.11"
+hmac = "0.12"
+sha2 = "0.10"
 
 # O_NOFOLLOW for symlink-safe file opens (Unix only; Windows uses handle attributes).
 [target.'cfg(unix)'.dependencies]

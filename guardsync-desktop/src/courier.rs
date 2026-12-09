@@ -140,19 +140,39 @@ pub fn atomic_write_with_backup(path: &Path, data: &[u8]) -> Result<()> {
     atomic_write_inner(path, data, true)
 }
 
+/// RAII temporary file: removed on drop unless it was renamed into place.
+struct TempGuard<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl Drop for TempGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(self.path);
+        }
+    }
+}
+
 fn atomic_write_inner(path: &Path, data: &[u8], keep_backup: bool) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
-    let name = path
-        .file_name()
-        .ok_or(DesktopError::Malformed("path has no file name"))?
-        .to_string_lossy()
-        .into_owned();
+    path.file_name()
+        .ok_or(DesktopError::Malformed("path has no file name"))?;
+    // Short fixed stem + random suffix: never embeds the (possibly very long) destination
+    // name, so the temp path cannot exceed path limits.
     let suffix = b64e(&crypto::random_bytes::<8>()?);
-    let tmp = parent.join(format!(".{name}.{suffix}.tmp"));
+    let tmp = parent.join(format!(".gs-tmp-{suffix}"));
+    // Any error path after creation removes the temp file. The guard is armed only once
+    // *this* call has created the file, so a failed `create_new` (e.g. a suffix collision
+    // with a live temp file) can never delete someone else's temp file.
+    let mut temp = TempGuard {
+        path: &tmp,
+        armed: false,
+    };
     {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -162,6 +182,7 @@ fn atomic_write_inner(path: &Path, data: &[u8], keep_backup: bool) -> Result<()>
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp)?;
+        temp.armed = true;
         file.write_all(data)?;
         file.sync_all()?;
     }
@@ -183,9 +204,10 @@ fn atomic_write_inner(path: &Path, data: &[u8], keep_backup: bool) -> Result<()>
         if let Err(e) = fs::rename(&tmp, path) {
             // Roll the old file back so the destination is never lost.
             let _ = fs::rename(&bak, path);
-            let _ = fs::remove_file(&tmp);
             return Err(DesktopError::Io(e));
         }
+        // Renamed into place: the guard must not delete the destination.
+        temp.armed = false;
     }
     #[cfg(not(windows))]
     {
@@ -208,6 +230,7 @@ fn atomic_write_inner(path: &Path, data: &[u8], keep_backup: bool) -> Result<()>
             backup.sync_all()?;
         }
         fs::rename(&tmp, path)?;
+        temp.armed = false;
         // Best-effort durability of the directory entry.
         if let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
@@ -238,13 +261,20 @@ pub fn open_regular_file(path: &Path) -> Result<fs::File> {
                 "refusing to read a symlink/reparse point",
             ));
         }
+        // Windows has no O_NONBLOCK for files: reject non-regular entries before opening
+        // so a pipe-like path cannot block the open.
+        if !pre.file_type().is_file() {
+            return Err(DesktopError::Malformed("not a regular file"));
+        }
     }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // O_NONBLOCK prevents a FIFO at this path from blocking forever; it has no effect
+        // on regular-file reads, so it does not need to be cleared after fstat.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path)?;
     let meta = file.metadata()?; // fstat on the opened handle
@@ -705,7 +735,8 @@ fn save_send_state(key_path: &Path, state: &SendState) -> Result<()> {
 struct ReplayState {
     #[serde(default)]
     highest: BTreeMap<String, u64>,
-    /// Last accepted sender timestamp per sender (unix seconds); used only for pruning.
+    /// Local receive time of the last accepted message per sender (unix seconds; never
+    /// the sender-controlled timestamp); used only for pruning.
     #[serde(default)]
     last_seen: BTreeMap<String, i64>,
     /// Authentication failures per envelope content digest (quarantine after N).
@@ -836,7 +867,15 @@ fn prune_replay_state(state: &mut ReplayState, now: i64, skew_secs: i64) {
             last_seen.remove(&sender);
         }
     }
-    // Bound the failure-accounting map too (keep the entries closest to quarantine).
+    bound_replay_failures(state);
+}
+
+/// Bound only the failure-accounting map (keep the entries closest to quarantine).
+///
+/// Used for the final save of a receive pass: by then every accepted mark has already
+/// pruned *before* inserting and saved itself, so pruning the high-water marks again
+/// here could evict a mark accepted in this same pass.
+fn bound_replay_failures(state: &mut ReplayState) {
     if state.failures.len() > MAX_REPLAY_SENDERS {
         let mut entries: Vec<(String, u32)> = state
             .failures
@@ -846,6 +885,24 @@ fn prune_replay_state(state: &mut ReplayState, now: i64, skew_secs: i64) {
         entries.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         state.failures = entries.into_iter().take(MAX_REPLAY_SENDERS).collect();
     }
+}
+
+/// Record an accepted envelope's high-water mark.
+///
+/// Prunes **before** inserting, so the just-accepted entry can never be evicted by the
+/// prune that follows its insertion (which would make the same envelope acceptable
+/// again on the next pass). Retention uses the local receive time (`now_unix`), never
+/// the sender-controlled envelope timestamp.
+fn record_accepted_sender(
+    state: &mut ReplayState,
+    sender_b64: &str,
+    counter: u64,
+    now_unix: i64,
+    skew_secs: i64,
+) {
+    prune_replay_state(state, now_unix, skew_secs);
+    state.highest.insert(sender_b64.to_string(), counter);
+    state.last_seen.insert(sender_b64.to_string(), now_unix);
 }
 
 /// Restore the persisted per-sender counters into a fresh [`ReplayCache`].
@@ -1131,7 +1188,8 @@ pub fn receive_envelopes<W: Write>(
                     error: e.to_string(),
                 });
                 // Count unreadable files too so they cannot occupy the window forever.
-                let digest = format!("{key_id}:io:{file}");
+                // Hash the name to a fixed-size digest: a raw file name is unbounded.
+                let digest = format!("{key_id}:io:{}", content_digest(file.as_bytes()));
                 let count = note_envelope_failure(&mut state, &digest);
                 if count >= MAX_ENVELOPE_FAILURES && quarantine(&path).is_ok() {
                     report.quarantined += 1;
@@ -1202,8 +1260,16 @@ pub fn receive_envelopes<W: Write>(
         // Persist the high-water mark BEFORE printing, so a crash can lose a message but
         // can never make it replayable.
         let sender_b64 = b64e(&envelope.sender);
-        state.highest.insert(sender_b64.clone(), envelope.counter);
-        state.last_seen.insert(sender_b64, envelope.created_unix);
+        // Prune BEFORE inserting (inside the helper) so the just-accepted mark can never
+        // be evicted by the prune that follows, and retention uses the local receive
+        // time, not the sender-controlled timestamp.
+        record_accepted_sender(
+            &mut state,
+            &sender_b64,
+            envelope.counter,
+            now_unix,
+            skew_secs,
+        );
         state.failures.remove(&digest);
         state_dirty = true;
         if let Err(e) = save_replay_state(key_path, &secret, &state) {
@@ -1257,7 +1323,10 @@ pub fn receive_envelopes<W: Write>(
         }
     }
     if state_dirty {
-        prune_replay_state(&mut state, now_unix, skew_secs);
+        // Bound only the failure map here: accepted marks already pruned before
+        // inserting (and saved) above, so a full prune now could evict a mark accepted
+        // in this pass. The high-water bounds are re-established before the next insert.
+        bound_replay_failures(&mut state);
         save_replay_state(key_path, &secret, &state)?;
     }
     Ok(report)
@@ -1368,5 +1437,109 @@ mod tests {
             .highest
             .contains_key(&sender(MAX_REPLAY_SENDERS as u64 + 9)));
         assert!(!state.highest.contains_key(&sender(0)));
+    }
+
+    // ---- audit regression tests (M2, L9, L10) ----
+
+    #[test]
+    fn accepted_sender_survives_its_own_prune() {
+        // M2: at the sender cap with every mark at the same `last_seen` as the incoming
+        // one, a prune-after-insert would evict the incoming mark (its key sorts first).
+        // `record_accepted_sender` prunes before inserting and stamps the local
+        // receive time, never a sender-controlled timestamp.
+        let mut state = ReplayState::default();
+        for i in 1..=MAX_REPLAY_SENDERS as u64 {
+            let s = sender(i);
+            state.highest.insert(s.clone(), 1);
+            state.last_seen.insert(s, 2000);
+        }
+        let fresh = b64e(&[0u8; 32]);
+        record_accepted_sender(&mut state, &fresh, 5, 2000, 30);
+        assert_eq!(state.highest.get(&fresh), Some(&5));
+        assert_eq!(state.last_seen.get(&fresh), Some(&2000));
+
+        // A later acceptance re-stamps with that call's local time.
+        record_accepted_sender(&mut state, &fresh, 6, 2500, 30);
+        assert_eq!(state.highest.get(&fresh), Some(&6));
+        assert_eq!(state.last_seen.get(&fresh), Some(&2500));
+    }
+
+    #[test]
+    fn atomic_write_handles_long_destination_names_without_leaks() {
+        // L9: the temp name must not embed the destination name, and no temp file may
+        // be left behind on success.
+        let dir = std::env::temp_dir().join(format!("gsd-l9-long-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Aim the full destination path just under the classic 260-char limit: with the
+        // old embedded-name temp pattern the temp path would exceed it.
+        let name_len = 240usize.saturating_sub(dir.as_os_str().len() + 1);
+        assert!(name_len >= 50, "temp dir too long for this test: {dir:?}");
+        let dest = dir.join("a".repeat(name_len));
+        atomic_write(&dest, b"payload").unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"payload");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".gs-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files leaked: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_removes_temp_on_error() {
+        // L9: a failing replace must clean up its temp file (the RAII guard), even on
+        // the error paths that return early via `?`.
+        let dir = std::env::temp_dir().join(format!("gsd-l9-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Destination is an existing directory (with a directory at its `.bak` path, so
+        // the Windows replace dance fails early): the write must fail and clean up.
+        let dest = dir.join("dest");
+        fs::create_dir(&dest).unwrap();
+        fs::create_dir(backup_path(&dest)).unwrap();
+        assert!(atomic_write(&dest, b"x").is_err());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".gs-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files leaked: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_regular_file_rejects_non_regular_entries() {
+        // L10: a directory (and, on Unix, a FIFO opened with O_NONBLOCK) must be
+        // rejected from the opened handle's metadata instead of blocking or reading.
+        let dir = std::env::temp_dir().join(format!("gsd-l10-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(matches!(
+            open_regular_file(&dir),
+            Err(DesktopError::Malformed(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_rejects_fifo_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("gsd-l10-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // With O_NONBLOCK the open returns immediately; fstat then rejects the FIFO.
+        assert!(matches!(
+            open_regular_file(&fifo),
+            Err(DesktopError::Malformed(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

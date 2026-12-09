@@ -24,18 +24,28 @@ use guardsync_desktop::courier::{
 use guardsync_desktop::{
     default_data_dir, generate_identity, load_identity, load_identity_with_generation,
     load_or_create_identity, load_revocations, now_unix, parse_id_32, read_password,
-    resolve_pairing_id, sanitize_terminal, save_identity, DesktopError, Progress, Receiver,
-    CIPHER_NAME, DEFAULT_REPLAY_CAP, DEFAULT_REPLAY_SKEW_SECS, KEY_LEN, MAX_PAIRING_FILE_BYTES,
+    resolve_pairing_id, sanitize_terminal, DesktopError, Progress, Receiver, CIPHER_NAME,
+    DEFAULT_REPLAY_CAP, DEFAULT_REPLAY_SKEW_SECS, KEY_LEN, MAX_PAIRING_FILE_BYTES,
     PASSWORD_ENV_VAR,
 };
 
 fn main() -> ExitCode {
-    // `args()` panics on non-UTF-8 arguments; `args_os` never does. Flags are ASCII, and
-    // Windows paths are UTF-16 (so lossless in practice); a non-UTF-8 path is at worst lossy.
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
+    // `args()` panics on non-UTF-8 arguments; `args_os` never does. Reject non-UTF-8
+    // explicitly instead of lossily converting it into a DIFFERENT path.
+    let mut args: Vec<String> = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        match arg.into_string() {
+            Ok(arg) => args.push(arg),
+            Err(os) => {
+                // Display only (sanitized); the offending OsString is never used as a path.
+                eprintln!(
+                    "error: argument is not valid UTF-8: {}",
+                    sanitize_terminal(&os.to_string_lossy())
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -64,6 +74,7 @@ fn run(args: &[String]) -> guardsync_desktop::Result<()> {
         "status" => cmd_status(rest),
         "identity" => cmd_identity(rest),
         "receive-pairing" => cmd_receive_pairing(rest),
+        "gui" | "--gui" => cmd_gui(rest),
         "help" | "--help" | "-h" => {
             print_global_help();
             Ok(())
@@ -96,6 +107,7 @@ fn print_global_help() {
          \x20 status           queue count and envelope ages for a courier directory\n\
          \x20 identity         create/load the local sealed identity; print its public key\n\
          \x20 receive-pairing  verify sealed pairing payloads from a local file/inbox\n\
+         \x20 gui              open the desktop GUI (also --gui); requires a graphical session\n\
          \x20 help             this text; every command also accepts --help\n\
          \n\
          Nothing is sent to any network or community server by this crate."
@@ -213,6 +225,37 @@ fn paths_overlap(a: &std::path::Path, b: &std::path::Path) -> bool {
     a == b || a.starts_with(&b) || b.starts_with(&a)
 }
 
+/// Refuse an output path that overlaps the identity directory's protected state.
+fn reject_protected_output(
+    out: &std::path::Path,
+    id_dir: &std::path::Path,
+) -> guardsync_desktop::Result<()> {
+    let identity = id_dir.join(guardsync_desktop::IDENTITY_FILE_NAME);
+    let replay_state = id_dir.join(guardsync_desktop::PAIRING_REPLAY_STATE_FILE);
+    let counter_state = id_dir.join("pairing-counter.state");
+    let protected = [
+        identity.clone(),
+        guardsync_desktop::courier::backup_path(&identity),
+        replay_state.clone(),
+        guardsync_desktop::courier::backup_path(&replay_state),
+        id_dir.join(guardsync_desktop::PAIRING_REPLAY_LOCK_FILE),
+        id_dir.join(guardsync_desktop::IDENTITY_LOCK_FILE),
+        counter_state.clone(),
+        guardsync_desktop::courier::backup_path(&counter_state),
+        id_dir.join("pairing-counter.lock"),
+    ];
+    for p in protected {
+        if paths_overlap(out, &p) {
+            return Err(DesktopError::Usage(format!(
+                "output path {} overlaps protected identity state {}; choose another path",
+                sanitize_terminal(&out.display().to_string()),
+                sanitize_terminal(&p.display().to_string())
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Short non-secret fingerprint of a public identity (first 8 bytes of SHA-512, hex).
 fn fingerprint(public: &[u8; 32]) -> String {
     let digest = sha512(public);
@@ -295,6 +338,32 @@ fn cmd_keygen(args: &[String]) -> guardsync_desktop::Result<()> {
     } else {
         None
     };
+    if let (Some(out), Some(dir)) = (&out, &dir) {
+        reject_protected_output(out, dir)?;
+    }
+    // Refuse (or, with --replace-identity, validate the existing password) BEFORE writing
+    // anything: a rejected or mis-passworded replacement must not leave a stray key file
+    // behind, and `replace_identity` re-validates under the locks before moving state.
+    if let Some(dir) = &dir {
+        let path = dir.join(guardsync_desktop::IDENTITY_FILE_NAME);
+        let exists = std::fs::symlink_metadata(&path).is_ok()
+            || std::fs::symlink_metadata(guardsync_desktop::courier::backup_path(&path)).is_ok()
+            || std::fs::symlink_metadata(dir.join(guardsync_desktop::PAIRING_REPLAY_STATE_FILE))
+                .is_ok();
+        if exists && !f.flag("replace-identity") {
+            return Err(DesktopError::Usage(format!(
+                "identity already exists in {}; pass --replace-identity to overwrite it",
+                sanitize_terminal(&dir.display().to_string())
+            )));
+        }
+        if exists {
+            if let Some(pwd) = &pwd {
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    let _ = load_identity(dir, pwd)?;
+                }
+            }
+        }
+    }
     if let (Some(out), Some(pwd)) = (out, pwd.as_ref()) {
         let outcome =
             write_key_file_with_options(&out, pwd, secret.as_bytes(), f.flag("reset-replay"))?;
@@ -309,36 +378,16 @@ fn cmd_keygen(args: &[String]) -> guardsync_desktop::Result<()> {
             sanitize_terminal(&out.display().to_string())
         );
     }
-    if let Some(dir) = &dir {
-        let path = dir.join(guardsync_desktop::IDENTITY_FILE_NAME);
-        let exists = std::fs::symlink_metadata(&path).is_ok()
-            || std::fs::symlink_metadata(guardsync_desktop::courier::backup_path(&path)).is_ok();
-        if exists && !f.flag("replace-identity") {
-            return Err(DesktopError::Usage(format!(
-                "identity already exists in {}; pass --replace-identity to overwrite it",
-                sanitize_terminal(&dir.display().to_string())
-            )));
-        }
-    }
     if let (Some(dir), Some(pwd)) = (dir, pwd.as_ref()) {
-        if f.flag("replace-identity") {
-            // The old replay state belongs to the replaced identity: move it aside
-            // (never delete possible rollback evidence) before writing the new identity.
-            let state = dir.join(guardsync_desktop::PAIRING_REPLAY_STATE_FILE);
-            if std::fs::symlink_metadata(&state).is_ok() {
-                let mut aside = state.as_os_str().to_os_string();
-                aside.push(format!(".replaced-{}-{}", std::process::id(), now_unix()));
-                let aside = PathBuf::from(aside);
-                std::fs::rename(&state, &aside)?;
-                eprintln!(
-                    "old pairing replay state moved aside to {}",
-                    sanitize_terminal(&aside.display().to_string())
-                );
-            }
+        // One locked identity+pairing transition: validates the old password, moves the
+        // old replay state aside and rolls back if either write fails.
+        let (path, moved) = guardsync_desktop::replace_identity(&dir, &identity, pwd)?;
+        if let Some(aside) = moved {
+            eprintln!(
+                "old pairing replay state moved aside to {}",
+                sanitize_terminal(&aside.display().to_string())
+            );
         }
-        let path = save_identity(&dir, &identity, pwd)?;
-        // A new identity always needs matching replay state (generation 0).
-        guardsync_desktop::PairingReplayStore::initialize(&dir, &identity, 0)?;
         println!(
             "sealed identity (AES-256 keystore) written to {}",
             sanitize_terminal(&path.display().to_string())
@@ -390,6 +439,12 @@ fn cmd_pair(args: &[String]) -> guardsync_desktop::Result<()> {
     parse_b64_32(&peer_b64)?;
     let pwd = password(&f)?;
     let dir = f.path("dir").unwrap_or_else(default_data_dir);
+    // Reject an output overlapping protected identity state BEFORE creating/loading the
+    // identity or advancing the persisted pairing counter.
+    let out = f
+        .path("out")
+        .unwrap_or_else(|| dir.join("pairing.signed.json"));
+    reject_protected_output(&out, &dir)?;
     let identity = load_or_create_identity(&dir, &pwd)?;
     let our_b64 = b64e(&identity.public_bytes());
 
@@ -437,9 +492,6 @@ fn cmd_pair(args: &[String]) -> guardsync_desktop::Result<()> {
     let signed = payload.sign(&identity)?;
 
     let safety = pair_safety_number(&our_b64, &peer_b64)?;
-    let out = f
-        .path("out")
-        .unwrap_or_else(|| dir.join("pairing.signed.json"));
     let json = serde_json::to_vec_pretty(&signed).map_err(|_| DesktopError::Serde)?;
     atomic_write(&out, &json)?;
 
@@ -536,6 +588,9 @@ fn print_verify_help() {
          --revocations loads a local revocation file.\n\
          --key-out opens the sealed pairing secret with your password and writes a courier\n\
          key file (GSK1/AES-256) usable by `send`/`receive`; the secret is never printed.\n\
+         A successful --key-out also records the replay mark (in the --pairing-id namespace\n\
+         if given, else the per-sender verify namespace), so the same payload cannot be\n\
+         extracted twice; without --key-out verify only checks and consumes nothing.\n\
          --reset-replay with --key-out replaces a replay sidecar belonging to a DIFFERENT key\n\
          (only after emptying the courier queue)."
     );
@@ -625,8 +680,14 @@ fn cmd_verify(args: &[String]) -> guardsync_desktop::Result<()> {
 
     // Persisted replay marks next to the identity (verify-local namespace per sender).
     let state_dir = f.path("dir").unwrap_or_else(default_data_dir);
+    if let Some(out) = &key_out {
+        reject_protected_output(out, &state_dir)?;
+    }
     // Use the real pairing id if the caller knows it; otherwise a verify-local namespace
-    // per sender.
+    // per sender. Only the explicit namespace is written by `receive-pairing`, so a check
+    // there is meaningful on its own; the verify-local namespace becomes meaningful only
+    // because a successful `--key-out` below records its mark there.
+    let explicit_pairing_id = f.get("pairing-id").is_some();
     let verify_pid = match f.get("pairing-id") {
         Some(s) => parse_id_32(s)?,
         None => verify_pairing_namespace(&signer_bytes),
@@ -642,9 +703,10 @@ fn cmd_verify(args: &[String]) -> guardsync_desktop::Result<()> {
             None
         }
     };
-    let replay_checked = match &state_identity {
+    // Open (never create: missing state is a rollback signal) and check coverage. The
+    // store is kept so a successful `--key-out` can record its mark in the same pass.
+    let mut store_opt = match &state_identity {
         Some((identity, generation)) => {
-            // Never create state here: missing state is a rollback signal.
             let store = guardsync_desktop::PairingReplayStore::open_for_identity(
                 &state_dir,
                 identity,
@@ -653,10 +715,11 @@ fn cmd_verify(args: &[String]) -> guardsync_desktop::Result<()> {
             if store.is_covered(&verify_pid, &signer_bytes, payload.counter) {
                 return Err(guardsync::Error::Replay.into());
             }
-            true
+            Some(store)
         }
-        None => false,
+        None => None,
     };
+    let store_consulted = store_opt.is_some();
 
     // The safety number must be computed over (LOCAL identity, signer) - the same pair the
     // peer computes. Using (--peer, signer) when --peer IS the signer produced
@@ -690,6 +753,55 @@ fn cmd_verify(args: &[String]) -> guardsync_desktop::Result<()> {
         }
         None => None,
     };
+
+    // `--key-out` is the durable consumption of this payload, so it happens (and its
+    // replay mark is recorded) BEFORE the summary is printed: the printed
+    // `replay_checked` then describes protection that actually exists. Without
+    // `--key-out` verify only checks, and in the default verify-local namespace that
+    // check alone cannot block a later run, so `replay_checked` honestly stays false
+    // there. An explicit `--pairing-id` checks the namespace `receive-pairing` writes,
+    // so it stays true even without `--key-out`.
+    let mut replay_recorded = false;
+    if let (Some(key_out_path), Some(pwd)) = (&key_out, &key_password) {
+        // `pairing_secret` has two incompatible meanings; never guess.
+        if pairing_secret_kind(payload.pairing_secret.as_str()) != PairingSecretKind::SealedGsk1 {
+            return Err(DesktopError::Malformed(
+                "pairing_secret is a raw pairing secret, not a sealed GSK1 blob; \
+                 use receive-pairing for raw QR payloads",
+            ));
+        }
+        let sealed = b64d(payload.pairing_secret.as_str())?;
+        let secret = guardsync::keystore::open_secret(pwd, PAIRING_SECRET_AAD, &sealed)?;
+        let outcome =
+            write_key_file_with_options(key_out_path, pwd, &secret, f.flag("reset-replay"))?;
+        if let Some(moved) = outcome.moved_replay_state {
+            eprintln!(
+                "old replay state moved aside to {} (empty queue assumed)",
+                sanitize_terminal(&moved.display().to_string())
+            );
+        }
+        // Record the mark only after the key file is durably written, then anchor the
+        // new state generation in the sealed identity (the store is dropped first, so
+        // re-anchoring takes the locks in the fixed identity-then-pairing order). If
+        // anchoring fails the state is ahead and fails closed, like `receive-pairing`.
+        if let (Some(store), Some((identity, _))) = (store_opt.as_mut(), &state_identity) {
+            let new_generation = store.mark(&verify_pid, &signer_bytes, payload.counter, now)?;
+            drop(store_opt.take());
+            let anchored =
+                guardsync_desktop::reanchor_pairing_replay(&state_dir, identity, pwd, true)?;
+            if anchored != new_generation {
+                return Err(DesktopError::Malformed(
+                    "pairing replay generation could not be anchored in the identity",
+                ));
+            }
+            replay_recorded = true;
+        }
+        eprintln!(
+            "courier key file written to {}",
+            sanitize_terminal(&key_out_path.display().to_string())
+        );
+    }
+    let replay_checked = store_consulted && (explicit_pairing_id || replay_recorded);
 
     // A valid signature only proves the payload is self-consistent; it does not prove the
     // peer is who they claim. `--peer` merely computes the safety number - only an explicit
@@ -744,29 +856,6 @@ fn cmd_verify(args: &[String]) -> guardsync_desktop::Result<()> {
         }
     }
 
-    if let (Some(key_out), Some(pwd)) = (key_out, key_password) {
-        // `pairing_secret` has two incompatible meanings; never guess.
-        if pairing_secret_kind(payload.pairing_secret.as_str()) != PairingSecretKind::SealedGsk1 {
-            return Err(DesktopError::Malformed(
-                "pairing_secret is a raw pairing secret, not a sealed GSK1 blob; \
-                 use receive-pairing for raw QR payloads",
-            ));
-        }
-        let sealed = b64d(payload.pairing_secret.as_str())?;
-        let secret = guardsync::keystore::open_secret(&pwd, PAIRING_SECRET_AAD, &sealed)?;
-        let outcome = write_key_file_with_options(&key_out, &pwd, &secret, f.flag("reset-replay"))?;
-        if let Some(moved) = outcome.moved_replay_state {
-            eprintln!(
-                "old replay state moved aside to {} (empty queue assumed)",
-                sanitize_terminal(&moved.display().to_string())
-            );
-        }
-        // NOTE: verify only CHECKS the replay mark; consuming it is receive-pairing's job.
-        eprintln!(
-            "courier key file written to {}",
-            sanitize_terminal(&key_out.display().to_string())
-        );
-    }
     Ok(())
 }
 
@@ -1208,6 +1297,9 @@ fn cmd_receive_pairing(args: &[String]) -> guardsync_desktop::Result<()> {
 
     // ---- local identity (secret sealed locally; nothing sent out) ----
     let id_dir = f.path("identity-dir").unwrap_or_else(default_data_dir);
+    if let Some(out) = &seal_out {
+        reject_protected_output(out, &id_dir)?;
+    }
     if let Some(inbox) = &inbox_arg {
         if paths_overlap(&id_dir, inbox) {
             return Err(DesktopError::Usage(
@@ -1257,7 +1349,7 @@ fn cmd_receive_pairing(args: &[String]) -> guardsync_desktop::Result<()> {
             let result = if seal_out.is_some() {
                 // Durable output: commit the replay mark only after the key is written.
                 rx.receive_pairing_persisted_then(&sealed, &pairing_id, now, |vp| {
-                    emit_summary(&vp.summary, json_out);
+                    emit_summary(&vp.summary, json_out)?;
                     summary_printed = true;
                     maybe_seal_out(
                         vp,
@@ -1275,7 +1367,7 @@ fn cmd_receive_pairing(args: &[String]) -> guardsync_desktop::Result<()> {
                 Ok(vp) => {
                     progress.finish(Some("verified"));
                     if !summary_printed {
-                        emit_summary(&vp.summary, json_out);
+                        emit_summary(&vp.summary, json_out)?;
                     }
                 }
                 Err(e) => {
@@ -1295,7 +1387,7 @@ fn cmd_receive_pairing(args: &[String]) -> guardsync_desktop::Result<()> {
                 );
             } else {
                 for s in &report.received {
-                    emit_summary(s, false);
+                    emit_summary(s, false)?;
                 }
                 eprintln!(
                     "summary: {} received, {} failed, {} total, {} deferred, {} already \
@@ -1324,13 +1416,15 @@ fn cmd_receive_pairing(args: &[String]) -> guardsync_desktop::Result<()> {
     Ok(())
 }
 
-fn emit_summary(s: &guardsync_desktop::PairingSummary, json: bool) {
+fn emit_summary(
+    s: &guardsync_desktop::PairingSummary,
+    json: bool,
+) -> guardsync_desktop::Result<()> {
     if json {
         // serde_json escapes C0 controls but emits Cf characters (e.g. bidi overrides)
         // verbatim: this is machine-readable data, NOT guaranteed terminal-safe. Pipe it.
-        if let Ok(out) = serde_json::to_string(s) {
-            println!("{out}");
-        }
+        let out = serde_json::to_string(s).map_err(|_| DesktopError::Serde)?;
+        println!("{out}");
     } else {
         // Non-secret fields only; every peer-controlled string is escaped (M10).
         println!(
@@ -1349,6 +1443,7 @@ fn emit_summary(s: &guardsync_desktop::PairingSummary, json: bool) {
             s.created_unix, s.expires_unix, s.counter, s.has_syncthing_api_key
         );
     }
+    Ok(())
 }
 
 fn maybe_seal_out(
@@ -1387,6 +1482,81 @@ fn extract_sealed_public(contents: &str) -> String {
     trimmed.to_string()
 }
 
+// ---------------------------------------------------------------------------------------------
+// gui
+// ---------------------------------------------------------------------------------------------
+
+fn print_gui_help() {
+    println!(
+        "gui (or --gui)\n\
+         \n\
+         Opens the GuardSync desktop GUI. It opens a desktop window; requires a graphical\n\
+         session. On a headless machine it reports an error on stderr and exits non-zero\n\
+         instead of panicking. No options are accepted except --help."
+    );
+}
+
+/// What `gui` does after its arguments are parsed.
+#[derive(Debug, PartialEq, Eq)]
+enum GuiAction {
+    Launch,
+    Help,
+}
+
+/// Parse `gui` arguments. Kept separate from launching so it is unit-testable without
+/// opening a window.
+fn parse_gui_args(args: &[String]) -> guardsync_desktop::Result<GuiAction> {
+    // `-h` is help here, as at the top level and in `safety` (the generic flag parser
+    // would otherwise treat it as an unknown `-h` option).
+    if args.iter().any(|a| a == "-h") {
+        return Ok(GuiAction::Help);
+    }
+    let f = Flags::parse(args);
+    if f.flag("help") {
+        return Ok(GuiAction::Help);
+    }
+    f.ensure_only(&["help"])?;
+    Ok(GuiAction::Launch)
+}
+
+fn cmd_gui(args: &[String]) -> guardsync_desktop::Result<()> {
+    match parse_gui_args(args)? {
+        GuiAction::Help => {
+            print_gui_help();
+            Ok(())
+        }
+        GuiAction::Launch => launch_gui(),
+    }
+}
+
+/// Launch the desktop GUI and turn any failure (headless session, eframe/winit error or
+/// panic inside the GUI runtime) into a clear error instead of a panic.
+fn launch_gui() -> guardsync_desktop::Result<()> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        guardsync_desktop::gui::run_gui,
+    ));
+    match outcome {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(gui_start_error(&e.to_string())),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            Err(gui_start_error(&message))
+        }
+    }
+}
+
+fn gui_start_error(detail: &str) -> DesktopError {
+    DesktopError::Io(std::io::Error::other(format!(
+        "could not start the desktop GUI: {} (it opens a desktop window; a graphical session \
+         is required)",
+        sanitize_terminal(detail)
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1420,5 +1590,67 @@ mod tests {
         std::fs::write(guardsync_desktop::courier::backup_path(&path), b"5").unwrap();
         assert_eq!(next_pairing_counter(&dir, None).unwrap(), 6);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gui_parsing_accepts_help_and_rejects_unknown_options() {
+        assert_eq!(parse_gui_args(&[]).unwrap(), GuiAction::Launch);
+        assert_eq!(
+            parse_gui_args(&["--help".to_string()]).unwrap(),
+            GuiAction::Help
+        );
+        // L11: `-h` is help for `gui`, as at the top level / in `safety`.
+        assert_eq!(
+            parse_gui_args(&["-h".to_string()]).unwrap(),
+            GuiAction::Help
+        );
+        assert!(
+            parse_gui_args(&["--bogus".to_string()]).is_err(),
+            "the gui command must reject options it does not understand"
+        );
+    }
+
+    #[test]
+    fn gui_command_and_gui_flag_route_to_help_without_launching() {
+        // Both spellings must reach the GUI command; --help keeps the test window-free.
+        assert!(run(&["gui".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["--gui".to_string(), "--help".to_string()]).is_ok());
+        assert!(run(&["gui".to_string(), "-h".to_string()]).is_ok());
+        assert!(run(&["--gui".to_string(), "-h".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn protected_output_paths_are_rejected() {
+        // L18: an output path must never overwrite the identity or its replay state
+        // (e.g. `pair --out identity.gsk1` inside the identity directory).
+        let id_dir = temp_dir("protected-out");
+        let rejected = [
+            id_dir.join(guardsync_desktop::IDENTITY_FILE_NAME),
+            guardsync_desktop::courier::backup_path(
+                &id_dir.join(guardsync_desktop::IDENTITY_FILE_NAME),
+            ),
+            id_dir.join(guardsync_desktop::PAIRING_REPLAY_STATE_FILE),
+            id_dir.join(guardsync_desktop::PAIRING_REPLAY_LOCK_FILE),
+            id_dir.join(guardsync_desktop::IDENTITY_LOCK_FILE),
+            id_dir.join("pairing-counter.state"),
+            id_dir.clone(), // the directory itself contains the protected files
+            // `..` aliases must not bypass the check.
+            id_dir.join("sub").join("..").join("identity.gsk1"),
+        ];
+        for out in &rejected {
+            assert!(
+                reject_protected_output(out, &id_dir).is_err(),
+                "must reject protected output {out:?}"
+            );
+        }
+        // Ordinary outputs elsewhere (and a sibling inside a subdirectory) are allowed.
+        assert!(reject_protected_output(&id_dir.join("pairing.signed.json"), &id_dir).is_ok());
+        let outside = id_dir
+            .parent()
+            .unwrap()
+            .join(format!("gsd-outside-{}", std::process::id()))
+            .join("identity.gsk1");
+        assert!(reject_protected_output(&outside, &id_dir).is_ok());
+        let _ = std::fs::remove_dir_all(&id_dir);
     }
 }

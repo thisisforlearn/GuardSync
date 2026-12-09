@@ -87,3 +87,29 @@ signed release APK; Rust core and desktop CLI pass with clippy `-D warnings` and
 - Passphrase strength is the user's responsibility (length policy only; PBKDF2 cannot fix a weak
   passphrase).
 - One one-off failure of the `beginConsume` concurrency test was observed twice in full-suite runs. The exact root cause was not proven, but `beginConsume` now verifies post-rename ownership (the source must be gone and the processing file present, otherwise the caller loses the race), and three consecutive full-suite runs passed afterwards. Recorded honestly rather than declared root-caused.
+
+## Desktop GUI + QR feature (addendum, 2026-12-09)
+
+A desktop GUI (`guardsync-desktop gui`, eframe/egui with the glow renderer) was added with QR
+pairing interoperable with the Android app's v2 payload (PBKDF2-HMAC-SHA256, AES-256-GCM,
+salt carried in the QR). Eleven implementation agents built it in disjoint files, followed by six
+adversarial audit agents (QR interop, GUI correctness, GUI performance, Rust safety, test quality,
+build/release). Headline results:
+
+- **Interop:** no cryptographic deviation from Android found; a full fixed QR vector was derived
+  independently in Python (`cryptography`) and matches byte-for-byte, including the PBKDF2 key.
+- **1 HIGH (performance):** Argon2id identity load ran on the UI thread in the Vault panel - moved
+  to a worker thread. Fixed.
+- **1 MEDIUM:** Rust `open_qr_v2` had no replay tracking - an opt-in `QrReplaySeenSet` was added and
+  wired into the GUI pairing panel (record after validation, per-nonce discard on cancel).
+- **Rust state fixes:** hashed failure digests (no more unloadable state via long file names),
+  prune-before-insert replay marks, one identity-lock order everywhere, RAII temp files in
+  `atomic_write`, FIFO/non-regular rejection, protected-output-path refusal.
+- **Build:** wgpu/ash fails to compile on this toolchain, so eframe uses glow-only features;
+  `clipboard`/`links` features restored after audit.
+- Desktop suite after the feature: 219 tests passing; fmt and clippy `-D warnings` clean.
+
+Still open (documented, not hidden): the GUI has not been run on this machine's display in an
+automated test (headless `gui --help` only); webhook-free webcam scanning does not exist - pairing
+uses paste-a-QR-text on the desktop; Android<->desktop pairing beyond the QR payload (keystore
+interop with the Rust `SignedPairing` flow) remains separate per-platform flows.

@@ -17,5 +17,6 @@ cargo test --manifest-path guardsync-desktop/Cargo.toml
 cargo run  --manifest-path guardsync-desktop/Cargo.toml -- --help
 ```
 
-**Status:** builds and passes 91 tests on Windows; clippy/fmt clean. The Android app is a separate
-deliverable. GPL-3.0-only.
+**Status:** builds and passes 219 tests on Windows; clippy/fmt clean. Includes the desktop GUI
+(`guardsync-desktop gui`) with QR pairing interoperable with the Android app's v2 QR payload.
+The Android app is a separate deliverable. GPL-3.0-only.

@@ -51,6 +51,9 @@
 #![warn(missing_docs)]
 
 pub mod courier;
+pub mod gui;
+pub mod qr_interop;
+pub mod qr_render;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -541,6 +544,10 @@ pub struct Receiver {
     identity: IdentityKey,
     password: Zeroizing<Vec<u8>>,
     replay: ReplayCache,
+    /// Bounds of `replay`, kept so a scratch cache with the same bounds can be built for
+    /// no-record checks (preview / pre-checks).
+    replay_cap: usize,
+    replay_skew_secs: i64,
     revoked: RevocationSet,
     /// Directory next to the local identity holding persisted replay state. Required for
     /// persisted receives; `receive_pairing` alone works in memory.
@@ -575,6 +582,8 @@ impl Receiver {
             identity,
             password,
             replay: ReplayCache::new(replay_cap, replay_skew_secs),
+            replay_cap,
+            replay_skew_secs,
             revoked: RevocationSet::default(),
             state_dir: None,
             identity_generation: None,
@@ -655,6 +664,29 @@ impl Receiver {
         &mut self.replay
     }
 
+    /// Check a message against the in-memory replay cache **without recording it**.
+    ///
+    /// Uses a throwaway scratch cache seeded with the sender's current high-water mark, so
+    /// timestamp-skew and monotonic-counter checks behave exactly like
+    /// [`ReplayCache::check_and_record`] while `self.replay` stays untouched. Used by the
+    /// preview path and as the pre-check in the persisted path, where a later durable step
+    /// may still fail and the message must remain receivable.
+    fn replay_would_accept(
+        &self,
+        replay_id: &[u8; KEY_LEN],
+        signer: &[u8; KEY_LEN],
+        counter: u64,
+        created_unix: i64,
+        now_unix: i64,
+    ) -> Result<()> {
+        let mut scratch = ReplayCache::new(self.replay_cap, self.replay_skew_secs);
+        if let Some(highest) = self.replay.highest_counter(signer) {
+            scratch.seed_high_water(signer, highest, now_unix)?;
+        }
+        scratch.check_and_record(replay_id, signer, counter, created_unix, now_unix)?;
+        Ok(())
+    }
+
     /// Compute the pairing id exactly as `guardsync::pairing::pairing_id`.
     ///
     /// `sender_identity_b64` is the peer's **non-secret** Ed25519 public key. `explicit` (a
@@ -725,12 +757,18 @@ impl Receiver {
         let state_dir = self.state_dir.clone().ok_or(DesktopError::Malformed(
             "local pairing state directory is not configured",
         ))?;
+        // Fixed lock order: identity first, then pairing (as in the persisted path).
+        let _identity_lock = lock_identity(&state_dir)?;
         let (store, generation) = self.open_pairing_store(&state_dir)?;
         self.identity_generation = Some(generation);
-        store.seed(&mut self.replay, pairing_id, now_unix)?;
         let (payload, replay_id) = self.authenticate_pairing(sealed_b64, pairing_id, now_unix)?;
         let signer = crate::courier::parse_b64_32(&payload.identity_public_b64)?;
-        self.replay.check_and_record(
+        // Check WITHOUT recording (scratch cache): a preview must not make the later
+        // persisted receive fail as a replay.
+        if store.is_covered(pairing_id, &signer, payload.counter) {
+            return Err(guardsync::Error::Replay.into());
+        }
+        self.replay_would_accept(
             &replay_id,
             &signer,
             payload.counter,
@@ -756,6 +794,8 @@ impl Receiver {
         let state_dir = self.state_dir.clone().ok_or(DesktopError::Malformed(
             "local pairing state directory is not configured",
         ))?;
+        // Fixed lock order: identity first, then pairing (held for the whole commit).
+        let identity_lock = lock_identity(&state_dir)?;
         // The store holds a cross-process lock for the whole check-and-commit. It must
         // already exist and belong to this identity/generation: never silently recreate it.
         let (mut store, generation) = self.open_pairing_store(&state_dir)?;
@@ -763,7 +803,11 @@ impl Receiver {
         store.seed(&mut self.replay, pairing_id, now_unix)?;
         let (payload, replay_id) = self.authenticate_pairing(sealed_b64, pairing_id, now_unix)?;
         let signer = crate::courier::parse_b64_32(&payload.identity_public_b64)?;
-        self.replay.check_and_record(
+        // Pre-check WITHOUT recording (scratch cache, including the timestamp-skew
+        // check): a failing durable step below must not leave an in-memory mark that
+        // makes the retry impossible, and a stale payload must fail before any durable
+        // side effect is produced.
+        self.replay_would_accept(
             &replay_id,
             &signer,
             payload.counter,
@@ -775,10 +819,19 @@ impl Receiver {
         let verified = self.finish_pairing(payload)?;
         // Durable side effect first: a failure here leaves the replay mark uncommitted.
         on_verified(&verified)?;
-        let new_generation = store.mark(pairing_id, &signer, counter, created)?;
+        // Record in memory only after the durable step succeeded.
+        self.replay
+            .check_and_record(&replay_id, &signer, counter, created, now_unix)?;
+        let new_generation = store.mark(pairing_id, &signer, counter, now_unix)?;
         // Anchor the new generation in the sealed identity. If this write fails the state
         // is ahead, which fails closed on the next open (never reopens replay).
-        save_identity_locked(&state_dir, &self.identity, &self.password, new_generation)?;
+        save_identity_locked(
+            &state_dir,
+            &self.identity,
+            &self.password,
+            new_generation,
+            &identity_lock,
+        )?;
         self.identity_generation = Some(new_generation);
         Ok(verified)
     }
@@ -829,8 +882,7 @@ impl Receiver {
         let secret = std::mem::take(&mut payload.pairing_secret);
 
         let peer_identity_b64 = payload.identity_public_b64.clone();
-        let safety =
-            pair_safety_number(&self.identity_public_b64(), &peer_identity_b64).unwrap_or_default();
+        let safety = pair_safety_number(&self.identity_public_b64(), &peer_identity_b64)?;
         let has_api = payload.syncthing_api_key_b64.is_some();
 
         let summary = PairingSummary {
@@ -881,6 +933,21 @@ impl Receiver {
             }
         };
 
+        // Fixed lock order: identity first, then pairing. The identity lock is held for
+        // the whole pass so a replay mark and its identity generation commit atomically
+        // with respect to other GuardSync processes.
+        let identity_lock = match lock_identity(&state_dir) {
+            Ok(lock) => lock,
+            Err(e) => {
+                return BatchReport {
+                    failed: vec![FailedItem {
+                        file: PAIRING_REPLAY_STATE_FILE.to_string(),
+                        error: e.to_string(),
+                    }],
+                    ..BatchReport::default()
+                };
+            }
+        };
         // The replay state lives next to the LOCAL identity (never in this drop dir) and is
         // locked for the whole pass, including the directory listing below. It is never
         // created here and must be anchored to this identity and its generation.
@@ -1129,25 +1196,21 @@ impl Receiver {
                 now_unix,
             ) {
                 Ok(()) => {
-                    let new_generation = match store.mark(
-                        pairing_id,
-                        &sender,
-                        payload.counter,
-                        payload.created_unix,
-                    ) {
-                        Ok(generation) => generation,
-                        Err(e) => {
-                            report.failed.push(FailedItem {
-                                file,
-                                error: format!("could not persist replay state: {e}"),
-                            });
-                            // Quarantine so a restart cannot re-import it.
-                            if quarantine_inbox_file(&path).is_ok() {
-                                report.quarantined += 1;
+                    let new_generation =
+                        match store.mark(pairing_id, &sender, payload.counter, now_unix) {
+                            Ok(generation) => generation,
+                            Err(e) => {
+                                report.failed.push(FailedItem {
+                                    file,
+                                    error: format!("could not persist replay state: {e}"),
+                                });
+                                // Quarantine so a restart cannot re-import it.
+                                if quarantine_inbox_file(&path).is_ok() {
+                                    report.quarantined += 1;
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                    };
+                        };
                     // Anchor the generation in the sealed identity (state is ahead on
                     // failure, which fails closed on the next open).
                     if let Err(e) = save_identity_locked(
@@ -1155,6 +1218,7 @@ impl Receiver {
                         &self.identity,
                         &self.password,
                         new_generation,
+                        &identity_lock,
                     ) {
                         report.failed.push(FailedItem {
                             file,
@@ -1196,7 +1260,11 @@ impl Receiver {
                 }
             }
         }
-        if let Err(e) = store.prune_and_save() {
+        // Persist WITHOUT pruning: every accepted mark above already pruned *before*
+        // inserting and saved itself, so a post-insert prune here could evict the very
+        // mark just accepted in this pass (reopening its replay). The bounds are
+        // re-established by the prune-before-insert at the start of the next pass.
+        if let Err(e) = store.save() {
             report.failed.push(FailedItem {
                 file: PAIRING_REPLAY_STATE_FILE.to_string(),
                 error: e.to_string(),
@@ -1206,8 +1274,18 @@ impl Receiver {
     }
 }
 
+/// Maximum length of a persisted failure digest. [`validate_pairing_state`] enforces the
+/// same bound on load, and [`PairingReplayStore::record_failure`] enforces it on write, so
+/// writer and loader are symmetric.
+const MAX_FAILURE_DIGEST_LEN: usize = 128;
+
 /// Non-secret digest for an unreadable file (name, size, mtime) so read errors can be
 /// failure-counted too.
+///
+/// The name/length/mtime are **hashed** to a fixed-size digest: embedding the raw file
+/// name would make the persisted digest unbounded, and a long file name would then make
+/// the authenticated state unloadable on the next run (the loader rejects digests over
+/// [`MAX_FAILURE_DIGEST_LEN`]).
 fn inbox_io_digest(path: &Path) -> String {
     let meta = std::fs::symlink_metadata(path).ok();
     let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -1220,7 +1298,11 @@ fn inbox_io_digest(path: &Path) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    format!("io:{name}:{len}:{mtime}")
+    let material = format!("{}:{name}:{len}:{mtime}", name.len());
+    format!(
+        "io:{}",
+        b64e(&guardsync::crypto::sha512(material.as_bytes())[..16])
+    )
 }
 
 /// Record an inbox failure. When `may_quarantine` is set and the threshold is reached, the
@@ -1345,9 +1427,16 @@ impl PairingReplayStore {
     /// `generation` is the anti-rollback generation stored in the sealed identity; the
     /// state must carry exactly the same value.
     pub fn open_for_identity(dir: &Path, identity: &IdentityKey, generation: u64) -> Result<Self> {
-        std::fs::create_dir_all(dir)?;
         let path = dir.join(PAIRING_REPLAY_STATE_FILE);
+        // Check BEFORE creating anything: a failed open must not leave a directory or lock
+        // file behind.
+        if std::fs::symlink_metadata(&path).is_err() {
+            return Err(DesktopError::Malformed(
+                "pairing replay state is missing; refusing to process (possible rollback/replay)",
+            ));
+        }
         let lock = crate::courier::FileLock::acquire(&dir.join(PAIRING_REPLAY_LOCK_FILE))?;
+        // Re-check under the lock (it may have been removed in between).
         if std::fs::symlink_metadata(&path).is_err() {
             return Err(DesktopError::Malformed(
                 "pairing replay state is missing; refusing to process (possible rollback/replay)",
@@ -1359,8 +1448,12 @@ impl PairingReplayStore {
     /// Open the state for explicit re-anchoring (generation is NOT checked against the
     /// identity here; the caller enforces that it may only move forward).
     fn open_for_reanchor(dir: &Path, identity: &IdentityKey) -> Result<Self> {
-        std::fs::create_dir_all(dir)?;
         let path = dir.join(PAIRING_REPLAY_STATE_FILE);
+        // Check BEFORE creating anything (as in `open_for_identity`): a failed open must
+        // not leave a directory or lock file behind.
+        if std::fs::symlink_metadata(&path).is_err() {
+            return Err(DesktopError::Malformed("pairing replay state is missing"));
+        }
         let lock = crate::courier::FileLock::acquire(&dir.join(PAIRING_REPLAY_LOCK_FILE))?;
         if std::fs::symlink_metadata(&path).is_err() {
             return Err(DesktopError::Malformed("pairing replay state is missing"));
@@ -1428,8 +1521,18 @@ impl PairingReplayStore {
     /// identity's or generation's state). Idempotent for the same identity + generation.
     pub fn initialize(dir: &Path, identity: &IdentityKey, generation: u64) -> Result<()> {
         std::fs::create_dir_all(dir)?;
-        let path = dir.join(PAIRING_REPLAY_STATE_FILE);
         let lock = crate::courier::FileLock::acquire(&dir.join(PAIRING_REPLAY_LOCK_FILE))?;
+        Self::initialize_locked(dir, identity, generation, lock)
+    }
+
+    /// Initialize assuming the pairing lock is already held (used by identity replacement).
+    fn initialize_locked(
+        dir: &Path,
+        identity: &IdentityKey,
+        generation: u64,
+        lock: crate::courier::FileLock,
+    ) -> Result<()> {
+        let path = dir.join(PAIRING_REPLAY_STATE_FILE);
         let identity_id = b64e(&identity.public_bytes());
         if std::fs::symlink_metadata(&path).is_ok() {
             // Reuse the strict loader: mismatched identity/generation is refused.
@@ -1500,11 +1603,14 @@ impl PairingReplayStore {
         pid: &[u8; KEY_LEN],
         sender: &[u8; KEY_LEN],
         counter: u64,
-        created_unix: i64,
+        now_unix: i64,
     ) -> Result<u64> {
         if counter == u64::MAX {
             return Err(DesktopError::Malformed("invalid pairing counter"));
         }
+        // Prune BEFORE inserting: the entry just accepted must never be the one evicted
+        // by the prune that follows (which would make the same payload acceptable again).
+        prune_pairing_replay_state(&mut self.state);
         let mark = self
             .state
             .by_pairing_id
@@ -1513,17 +1619,17 @@ impl PairingReplayStore {
             .entry(b64e(sender))
             .or_insert(PairingSenderMark {
                 highest: counter,
-                last_seen: created_unix,
+                last_seen: now_unix,
             });
         mark.highest = mark.highest.max(counter);
-        mark.last_seen = mark.last_seen.max(created_unix);
+        // Local receive time, not the sender-controlled created timestamp.
+        mark.last_seen = mark.last_seen.max(now_unix);
         self.generation = self
             .generation
             .checked_add(1)
             .ok_or(DesktopError::Malformed(
                 "pairing state generation exhausted",
             ))?;
-        prune_pairing_replay_state(&mut self.state);
         self.save()?;
         Ok(self.generation)
     }
@@ -1534,7 +1640,18 @@ impl PairingReplayStore {
     }
 
     /// Record one failed attempt for a content digest; returns the accumulated count.
+    ///
+    /// Digests must satisfy the same bound the loader enforces
+    /// ([`MAX_FAILURE_DIGEST_LEN`]): an over-long digest is rejected here instead of
+    /// bricking the state for the next load. Pruning happens **before** inserting so the
+    /// entry just recorded can never be the one evicted by its own prune.
     pub fn record_failure(&mut self, digest: &str, now_unix: i64) -> Result<u32> {
+        if digest.is_empty() || digest.len() > MAX_FAILURE_DIGEST_LEN {
+            return Err(DesktopError::Malformed(
+                "failure digest is empty or too long",
+            ));
+        }
+        prune_pairing_replay_state(&mut self.state);
         let mark = self
             .state
             .failures
@@ -1546,7 +1663,6 @@ impl PairingReplayStore {
         mark.count = mark.count.saturating_add(1);
         mark.last_seen = now_unix;
         let count = mark.count;
-        prune_pairing_replay_state(&mut self.state);
         self.save()?;
         Ok(count)
     }
@@ -1623,7 +1739,7 @@ fn validate_pairing_state(state: &PairingReplayState) -> Result<()> {
         }
     }
     for (digest, mark) in &state.failures {
-        if digest.is_empty() || digest.len() > 128 || mark.count == 0 {
+        if digest.is_empty() || digest.len() > MAX_FAILURE_DIGEST_LEN || mark.count == 0 {
             return Err(DesktopError::Malformed("pairing replay state is malformed"));
         }
     }
@@ -1851,6 +1967,18 @@ pub fn generate_identity() -> Result<IdentityKey> {
     Ok(IdentityKey::generate()?)
 }
 
+/// Proof that the local identity lock is held.
+///
+/// Lock order is fixed: **identity, then pairing**. Code needing both must take this first;
+/// [`save_identity_locked`] requires the token so it cannot be called without it.
+struct IdentityLock(#[allow(dead_code)] crate::courier::FileLock);
+
+fn lock_identity(dir: &Path) -> Result<IdentityLock> {
+    Ok(IdentityLock(crate::courier::FileLock::acquire(
+        &dir.join(IDENTITY_LOCK_FILE),
+    )?))
+}
+
 fn reject_symlink_or_non_file(path: &Path) -> Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -1875,7 +2003,22 @@ fn reject_symlink_or_non_file(path: &Path) -> Result<()> {
 /// sealed under an old password is not left behind). A symlink destination is refused.
 pub fn save_identity(dir: &Path, identity: &IdentityKey, user_password: &[u8]) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let _lock = crate::courier::FileLock::acquire(&dir.join(IDENTITY_LOCK_FILE))?;
+    let identity_lock = lock_identity(dir)?;
+    // L7: never write a different identity over a directory whose replay state is
+    // anchored to the old one (that would brick the directory).
+    let state_path = dir.join(PAIRING_REPLAY_STATE_FILE);
+    if std::fs::symlink_metadata(&state_path).is_ok() {
+        let raw = crate::courier::read_file_capped(&state_path, MAX_PAIRING_STATE_BYTES)?;
+        let file: PairingStateFile = serde_json::from_slice(&raw)
+            .map_err(|_| DesktopError::Malformed("pairing replay state is malformed"))?;
+        if file.identity_id != b64e(&identity.public_bytes()) {
+            return Err(DesktopError::Malformed(
+                "pairing replay state belongs to a different identity; use \
+                 keygen --replace-identity or remove the identity dir after checking for \
+                 rollback",
+            ));
+        }
+    }
     // Preserve the generation of the SAME identity; a different identity starts at 0.
     let generation = match load_identity_with_generation(dir, user_password) {
         Ok((existing, generation)) if existing.public_bytes() == identity.public_bytes() => {
@@ -1885,7 +2028,7 @@ pub fn save_identity(dir: &Path, identity: &IdentityKey, user_password: &[u8]) -
         Err(DesktopError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e),
     };
-    save_identity_locked(dir, identity, user_password, generation)
+    save_identity_locked(dir, identity, user_password, generation, &identity_lock)
 }
 
 /// Write the identity (and its anti-rollback generation) atomically.
@@ -1897,6 +2040,7 @@ fn save_identity_locked(
     identity: &IdentityKey,
     user_password: &[u8],
     generation: u64,
+    _identity_lock: &IdentityLock,
 ) -> Result<PathBuf> {
     let path = dir.join(IDENTITY_FILE_NAME);
     let backup = crate::courier::backup_path(&path);
@@ -1986,7 +2130,7 @@ pub fn recover_identity_from_backup_with(
     allow_replace: bool,
 ) -> Result<IdentityKey> {
     std::fs::create_dir_all(dir)?;
-    let _lock = crate::courier::FileLock::acquire(&dir.join(IDENTITY_LOCK_FILE))?;
+    let _lock = lock_identity(dir)?;
     let path = dir.join(IDENTITY_FILE_NAME);
     let backup = crate::courier::backup_path(&path);
     reject_symlink_or_non_file(&backup)?;
@@ -2040,7 +2184,7 @@ pub fn load_or_create_identity(dir: &Path, user_password: &[u8]) -> Result<Ident
         ));
     }
 
-    let _lock = crate::courier::FileLock::acquire(&dir.join(IDENTITY_LOCK_FILE))?;
+    let identity_lock = lock_identity(dir)?;
     // Re-check under the lock.
     match std::fs::symlink_metadata(&path) {
         Ok(_) => {
@@ -2066,7 +2210,7 @@ pub fn load_or_create_identity(dir: &Path, user_password: &[u8]) -> Result<Ident
         ));
     }
     let id = generate_identity()?;
-    save_identity_locked(dir, &id, user_password, 0)?;
+    save_identity_locked(dir, &id, user_password, 0, &identity_lock)?;
     // Only a brand-new identity gets a fresh replay state (generation 0). If that fails,
     // roll the identity back so the directory is not left bricked.
     if let Err(e) = PairingReplayStore::initialize(dir, &id, 0) {
@@ -2095,6 +2239,8 @@ pub fn reanchor_pairing_replay(
             "re-anchoring requires explicit confirmation",
         ));
     }
+    // Fixed lock order: identity first, then pairing.
+    let identity_lock = lock_identity(dir)?;
     let (existing, identity_generation) = load_identity_with_generation(dir, user_password)?;
     if existing.public_bytes() != identity.public_bytes() {
         return Err(DesktopError::Malformed(
@@ -2111,9 +2257,96 @@ pub fn reanchor_pairing_replay(
         ));
     }
     if state_generation > identity_generation {
-        save_identity_locked(dir, identity, user_password, state_generation)?;
+        save_identity_locked(
+            dir,
+            identity,
+            user_password,
+            state_generation,
+            &identity_lock,
+        )?;
     }
     Ok(state_generation)
+}
+
+/// Explicitly replace the local identity, preserving the old replay state aside.
+///
+/// Lock order is identity then pairing. The existing identity's password is validated
+/// before anything is moved (and the old state is moved aside only under the pairing
+/// lock). If creating the new replay state fails the old state is restored; if saving
+/// the new identity fails the new state is removed, the old state is restored and the
+/// identity itself is rolled back (from its `.bak`, or removed if none existed before),
+/// so the directory is never left with a new identity anchored to the old state.
+pub fn replace_identity(
+    dir: &Path,
+    identity: &IdentityKey,
+    user_password: &[u8],
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    std::fs::create_dir_all(dir)?;
+    let identity_lock = lock_identity(dir)?;
+    let path = dir.join(IDENTITY_FILE_NAME);
+    let identity_existed = std::fs::symlink_metadata(&path).is_ok();
+    if identity_existed {
+        // Validate the password against the existing identity BEFORE moving anything.
+        let _ = load_identity(dir, user_password)?;
+    }
+    let pairing_lock = crate::courier::FileLock::acquire(&dir.join(PAIRING_REPLAY_LOCK_FILE))?;
+    let state_path = dir.join(PAIRING_REPLAY_STATE_FILE);
+    let mut moved = None;
+    if std::fs::symlink_metadata(&state_path).is_ok() {
+        let suffix = b64e(&guardsync::crypto::random_bytes::<4>()?);
+        let mut aside = state_path.as_os_str().to_os_string();
+        aside.push(format!(".replaced-{suffix}"));
+        let aside = PathBuf::from(aside);
+        std::fs::rename(&state_path, &aside)?;
+        moved = Some(aside);
+    }
+    // Create the new state while still holding the pairing lock.
+    let salt = guardsync::crypto::random_bytes::<16>()?;
+    let key = pairing_state_key(identity, &salt)?;
+    let store = PairingReplayStore {
+        path: state_path.clone(),
+        state: PairingReplayState::default(),
+        salt,
+        identity_id: b64e(&identity.public_bytes()),
+        generation: 0,
+        key,
+        _lock: pairing_lock,
+    };
+    if let Err(e) = store.save() {
+        // Identity untouched; restore the old state while still holding the pairing lock.
+        let _ = std::fs::remove_file(&state_path);
+        if let Some(aside) = &moved {
+            let _ = std::fs::rename(aside, &state_path);
+        }
+        drop(store);
+        return Err(e);
+    }
+    match save_identity_locked(dir, identity, user_password, 0, &identity_lock) {
+        Ok(path) => {
+            drop(store);
+            Ok((path, moved))
+        }
+        Err(e) => {
+            // Roll the identity back: `save_identity_locked` keeps the previous file as
+            // `<name>.bak` when the new file cannot be verified, so restore it; with no
+            // backup there was no (surviving) previous identity to restore, so a brand-new
+            // primary is removed only when none existed before. Then restore the old
+            // replay state, still under the pairing lock.
+            let backup = crate::courier::backup_path(&path);
+            if std::fs::symlink_metadata(&backup).is_ok() {
+                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::rename(&backup, &path);
+            } else if !identity_existed {
+                let _ = std::fs::remove_file(&path);
+            }
+            let _ = std::fs::remove_file(&state_path);
+            if let Some(aside) = &moved {
+                let _ = std::fs::rename(aside, &state_path);
+            }
+            drop(store);
+            Err(e)
+        }
+    }
 }
 
 // ---------------- Revocations (local, non-secret) ----------------
@@ -3413,5 +3646,197 @@ mod tests {
             .collect();
         assert_eq!(kept.len(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ---- audit regression tests (M1, M2, L3, L7, L17) ----
+
+    #[test]
+    fn inbox_io_digest_stays_loadable_for_long_file_names() {
+        // M1: an unreadable file with a very long name must not produce a failure digest
+        // the loader later rejects (which would brick the authenticated state).
+        let tmp = std::env::temp_dir().join(format!("gsd-m1-digest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join(format!("{}.b64", "a".repeat(200)));
+        std::fs::write(&path, b"x").unwrap();
+
+        let digest = inbox_io_digest(&path);
+        assert!(digest.len() <= 32, "digest must be fixed-size: {digest}");
+        assert_eq!(digest, inbox_io_digest(&path), "digest must be stable");
+
+        // The full namespaced digest persisted by `receive_inbox` must pass the loader's
+        // validation, and `record_failure` must enforce the same bound on write.
+        let full = format!("{}:{digest}", b64e(&[7u8; KEY_LEN]));
+        let identity = load_or_create_identity(&tmp, USER_PASSWORD).unwrap();
+        let mut store = PairingReplayStore::open_for_identity(&tmp, &identity, 0).unwrap();
+        assert!(store.record_failure(&"x".repeat(129), 1000).is_err());
+        assert!(store.record_failure("", 1000).is_err());
+        assert_eq!(store.record_failure(&full, 1000).unwrap(), 1);
+        validate_pairing_state(&store.state).unwrap();
+        drop(store);
+
+        // Reloaded from disk, the state carrying the long-name digest still loads.
+        let reopened = PairingReplayStore::open_for_reanchor(&tmp, &identity).unwrap();
+        assert!(reopened.state.failures.contains_key(&full));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pairing_mark_prunes_before_inserting_and_uses_local_time() {
+        // M2: at the per-pairing sender cap, with every existing mark at the same
+        // `last_seen` as the incoming one, a prune-after-insert would evict the incoming
+        // mark (it sorts first). Prune-before-insert must keep it, persisted, with the
+        // local receive time as `last_seen`.
+        let tmp = std::env::temp_dir().join(format!("gsd-m2-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let identity = load_or_create_identity(&tmp, USER_PASSWORD).unwrap();
+        let pid = [7u8; KEY_LEN];
+        let fresh = [0u8; KEY_LEN]; // base64 "AAAA..." sorts before every filled sender
+        let mut store = PairingReplayStore::open_for_identity(&tmp, &identity, 0).unwrap();
+        {
+            let senders = store.state.by_pairing_id.entry(b64e(&pid)).or_default();
+            for i in 1..=MAX_PAIRING_REPLAY_SENDERS as u64 {
+                let mut sender = [0u8; KEY_LEN];
+                sender[..8].copy_from_slice(&i.to_le_bytes());
+                senders.insert(
+                    b64e(&sender),
+                    PairingSenderMark {
+                        highest: 1,
+                        last_seen: 2000,
+                    },
+                );
+            }
+        }
+        store.save().unwrap();
+
+        store.mark(&pid, &fresh, 5, 2000).unwrap();
+        assert!(
+            store.is_covered(&pid, &fresh, 5),
+            "just-accepted mark must survive its own prune"
+        );
+        let mark = store
+            .state
+            .by_pairing_id
+            .get(&b64e(&pid))
+            .and_then(|senders| senders.get(&b64e(&fresh)))
+            .expect("fresh mark persisted in memory");
+        assert_eq!(mark.last_seen, 2000, "last_seen is the local receive time");
+        drop(store);
+
+        // And on disk, under a fresh load.
+        let reopened = PairingReplayStore::open_for_reanchor(&tmp, &identity).unwrap();
+        assert!(reopened.is_covered(&pid, &fresh, 5));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preview_and_failed_callback_do_not_consume_replay_mark() {
+        // L3: previewing must not make the later persisted receive fail, and a failing
+        // `on_verified` must leave the same receiver able to retry successfully.
+        let tmp = std::env::temp_dir().join(format!("gsd-l3-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let identity = load_or_create_identity(&tmp, USER_PASSWORD).unwrap();
+        let sender = IdentityKey::generate().unwrap();
+        let (sealed, pid) = sealed_from_sender(
+            &sender,
+            &b64e(&identity.public_bytes()),
+            USER_PASSWORD,
+            1,
+            1000,
+        );
+        let mut rx = Receiver::new(
+            identity,
+            unwrap_pwd(USER_PASSWORD),
+            DEFAULT_REPLAY_CAP,
+            DEFAULT_REPLAY_SKEW_SECS,
+        )
+        .with_pairing_state_dir(&tmp);
+
+        assert!(rx.receive_pairing_preview(&sealed, &pid, 1000).is_ok());
+        assert!(rx.receive_pairing_preview(&sealed, &pid, 1000).is_ok());
+        assert_eq!(
+            rx.replay_cache_mut()
+                .highest_counter(&sender.public_bytes()),
+            None,
+            "preview must not record in the in-memory cache"
+        );
+
+        let err = match rx.receive_pairing_persisted_then(&sealed, &pid, 1000, |_| {
+            Err(DesktopError::Malformed("disk full"))
+        }) {
+            Ok(_) => panic!("failing callback must surface"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("disk full"), "{err}");
+        assert_eq!(
+            rx.replay_cache_mut()
+                .highest_counter(&sender.public_bytes()),
+            None,
+            "a failed durable step must not leave an in-memory mark"
+        );
+
+        // Same receiver, same payload: now it commits exactly once.
+        assert!(rx.receive_pairing_persisted(&sealed, &pid, 1000).is_ok());
+        assert!(matches!(
+            rx.receive_pairing_persisted(&sealed, &pid, 1000),
+            Err(DesktopError::Core(guardsync::Error::Replay))
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_identity_refuses_to_brick_directory_with_other_identity() {
+        // L7: writing a different identity over a directory whose replay state is
+        // anchored to the old identity would brick it; it must be refused untouched.
+        let tmp = std::env::temp_dir().join(format!("gsd-l7-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let original = load_or_create_identity(&tmp, USER_PASSWORD).unwrap();
+        let original_public = original.public_bytes();
+        let identity_path = tmp.join(IDENTITY_FILE_NAME);
+        let before = std::fs::read(&identity_path).unwrap();
+
+        let other = IdentityKey::generate().unwrap();
+        let err = save_identity(&tmp, &other, USER_PASSWORD)
+            .expect_err("saving a different identity over anchored state must be refused");
+        assert!(err.to_string().contains("different identity"), "{err}");
+        assert_eq!(
+            std::fs::read(&identity_path).unwrap(),
+            before,
+            "identity file must be untouched"
+        );
+        assert_eq!(
+            load_identity(&tmp, USER_PASSWORD).unwrap().public_bytes(),
+            original_public
+        );
+
+        // Saving the SAME identity (e.g. a password change) still works.
+        save_identity(&tmp, &original, USER_PASSWORD).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn open_for_identity_creates_nothing_on_failure() {
+        // L17: a failed open must leave neither a directory nor a lock file behind.
+        let base = std::env::temp_dir().join(format!("gsd-l17-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let identity = IdentityKey::generate().unwrap();
+
+        let missing = base.join("missing-identity-dir");
+        assert!(PairingReplayStore::open_for_identity(&missing, &identity, 0).is_err());
+        assert!(
+            !missing.exists(),
+            "failed open must not create the directory"
+        );
+
+        let empty = base.join("empty-identity-dir");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(PairingReplayStore::open_for_identity(&empty, &identity, 0).is_err());
+        assert_eq!(
+            std::fs::read_dir(&empty).unwrap().count(),
+            0,
+            "failed open must not create a lock file"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

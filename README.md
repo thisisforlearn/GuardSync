@@ -48,7 +48,7 @@ end-to-end today is the Android pairing/vault UI and the desktop CLI.
 ## Status (honest)
 
 - **Rust core:** compiles; **229 tests** (+1 doctest); `cargo fmt`, `cargo check`, `cargo clippy -- -D warnings` clean.
-- **Desktop CLI:** **91 tests**; fmt/clippy clean; end-to-end CLI smoke test passed.
+- **Desktop CLI:** **219 tests** (incl. GUI panel logic and QR interop); fmt/clippy clean; end-to-end CLI smoke test passed.
 - **Android app:** builds with AGP 9 / Gradle 9.9.3 / JDK 25 on this machine; **332 unit tests, 0 failures, 3 skipped** (two hardware-keystore tests and one platform symlink test; Robolectric ships no `AndroidKeyStore` provider, so real Keystore stays unverified without a device); **lint passes with 0 errors** (warnings only); signed **release APK** produced (v2 + v3 signatures; key kept outside the repository).
 - **Not installed on a physical device** - camera, real Android Keystore/StrongBox, and on-device behavior are **unverified**. No emulator was used.
 - **Not a full Syncthing-Fork fork**, no Rust-JNI in the APK, no Android NDK build. The APK does not embed the Rust core.
@@ -74,6 +74,7 @@ Desktop CLI:
 ```sh
 cargo test --manifest-path guardsync-desktop/Cargo.toml
 cargo run --manifest-path guardsync-desktop/Cargo.toml -- --help
+cargo run --manifest-path guardsync-desktop/Cargo.toml -- gui   # desktop GUI (QR pairing, courier, vault)
 ```
 
 Android (Gradle wrapper is committed):
@@ -148,6 +149,7 @@ beyond honest reporting.
 ## Docs
 
 - `docs/TRANSPORT.md` - hardened courier design and honest limits.
+- `docs/DESKTOP_GUI.md` - desktop GUI + QR pairing build contract.
 - `docs/AUDITS.md` - five-round audit log, fixes and accepted backlog.
 - `docs/QUALITY.md` - the top-quality process.
 - `docs/EDGE_CASES.md` - edge-case test matrix.
